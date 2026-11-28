@@ -31,7 +31,9 @@ def read_wav(path: str) -> tuple[np.ndarray, int]:
         return data, sr
     import wave
 
-    with wave.open(path, "rb") as wf:
+    # Python 3.14 removed the path-like shortcut: wave.open now requires an
+    # already-open binary file object, so pass an explicit string path here.
+    with wave.open(str(path), "rb") as wf:
         sr = wf.getframerate()
         frames = wf.readframes(wf.getnframes())
         audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
