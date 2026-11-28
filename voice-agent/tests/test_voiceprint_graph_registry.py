@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from voice_agent.auth.neo4j_write_policy import GraphWritePolicy
 from voice_agent.auth.registry import VoiceprintRegistry
 from voice_agent.auth.verify import verify_audio_segment
 from voice_agent.auth.voiceprint_graph import VoiceprintGraphStore
@@ -252,12 +253,19 @@ class _FakeTxResult:
     def __init__(self, rows: list[dict]):
         self._rows = rows
         self._idx = 0
+        self.consumed = False
 
     def single(self):
         return self._rows[0] if self._rows else None
 
     def __iter__(self):
         return iter(self._rows)
+
+    def consume(self):
+        # Real Result.consume() commits the auto-commit transaction and surfaces
+        # write errors; the store calls it explicitly for that reason.
+        self.consumed = True
+        return None
 
 
 class _FakeSession:
@@ -273,9 +281,11 @@ class _FakeSession:
     def __exit__(self, *exc):
         return False
 
-    def run(self, cypher: str, **params):
-        self.run_calls.append((cypher, params))
-        lowered = cypher.lower()
+    def run(self, cypher, **params):
+        # Cypher arrives as neo4j.Query when a transaction timeout is attached.
+        text = getattr(cypher, "text", cypher)
+        self.run_calls.append((text, params))
+        lowered = text.lower()
         if "vector.query" in lowered and "speaker_embedding_idx" in lowered:
             # owner query filters by user_id; speaker query does not
             if "tolower(node.user_id)" in lowered:
@@ -302,7 +312,13 @@ def _make_store_with_session(session: _FakeSession) -> VoiceprintGraphStore:
 
     store = VoiceprintGraphStore.__new__(VoiceprintGraphStore)
     store.EMBEDDING_DIMENSION = 3
+    store.uri = "bolt://fake:7687"
+    store.user = "neo4j"
+    store.password = "pw"
+    store.policy = GraphWritePolicy()
     store.database = "neo4j"
+    store.resolve_error = None
+    store.schema_error = None
     store._driver = lambda: _FakeDriver(session)  # type: ignore[assignment]
     return store
 
@@ -362,9 +378,7 @@ def test_foreign_absorption_allowed_when_foreign_is_clearly_better() -> None:
 def test_device_scope_save_triggers_speaker_linkage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from voice_agent.auth.voiceprint_graph import VoiceprintGraphStore
 
-    store = VoiceprintGraphStore.__new__(VoiceprintGraphStore)
-    store.EMBEDDING_DIMENSION = 3
-    store.database = "neo4j"
+    store = _make_store_with_session(_FakeSession())
 
     calls: dict[str, object] = {}
 

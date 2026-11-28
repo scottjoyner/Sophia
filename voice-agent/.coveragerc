@@ -9,7 +9,6 @@ omit =
     cli.py
     bench/*
     */server/ws_protocol.py
-    */server/readiness.py
     */auth/diarization.py
     */auth/neo4j_schema.py
     */auth/voiceprint_graph.py

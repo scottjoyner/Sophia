@@ -14,7 +14,10 @@ class _FakeNeo4j:
         self.last_query: str | None = None
 
     @classmethod
-    def driver(cls, uri, auth):
+    def driver(cls, uri, auth, **kwargs):
+        # The real driver is always constructed with explicit connect/transaction
+        # timeouts (reliability plan §7), so the double must accept them.
+        cls.driver_kwargs = kwargs
         return cls._instance
 
     def seed(self, container_path: str, *, status: str = "pending") -> None:
@@ -34,6 +37,9 @@ class _FakeNeo4j:
         )
 
     def run(self, query, **params):
+        # Queries arrive as neo4j.Query when a server-side transaction timeout is
+        # attached, so unwrap to the cypher text before matching on it.
+        query = getattr(query, "text", query)
         self.last_query = query
         if "ingest_status = 'enrolled'" in query:
             advanced = 0

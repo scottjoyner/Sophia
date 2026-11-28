@@ -8,6 +8,64 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# Client-facing "did this land in the graph?" states. ``saved`` is the only one
+# that means the graph has it; ``pending`` means it is durably queued here and
+# will be replayed; ``failed`` means the outbox itself could not take it (the UI
+# should say so rather than imply a retry is coming).
+GRAPH_SAVE_SAVED = "saved"
+GRAPH_SAVE_PENDING = "pending"
+GRAPH_SAVE_FAILED = "failed"
+GRAPH_SAVE_NOT_CONFIGURED = "not_configured"
+
+GRAPH_SAVE_LABEL = {
+    GRAPH_SAVE_SAVED: "saved to graph",
+    GRAPH_SAVE_PENDING: "saved locally; queued for the graph",
+    GRAPH_SAVE_FAILED: "saved locally; graph write lost",
+    GRAPH_SAVE_NOT_CONFIGURED: "saved locally; no graph configured",
+}
+
+# The outbox shares the artifacts database with the rest of Sophia's local state
+# (the same file the voiceprint registry uses). The server and the replay script
+# must agree on this name: a mismatched path makes the operator replay an empty
+# database while the real backlog sits untouched.
+OUTBOX_DB_NAME = "results.sqlite"
+
+
+def graph_save_signal(
+    *,
+    saved: bool,
+    error: str | None = None,
+    queued: bool = False,
+    configured: bool = True,
+) -> dict[str, Any]:
+    """Build the `saved locally` vs `saved to graph` contract for a response body.
+
+    The UI needs one unambiguous answer per write, not a pair of flags it has to
+    interpret. Every capture/verify/meeting response should spread this, so a
+    single component can render it:
+
+        "graph_saved": true, "graph_state": "saved",
+        "graph_save": "saved to graph", "graph_pending": false, "graph_error": null
+
+    A client can rely on ``graph_saved`` for the badge and ``graph_pending`` for the
+    "will be retried" hint; ``graph_state`` is the value to switch on.
+    """
+    if saved:
+        state = GRAPH_SAVE_SAVED
+    elif not configured:
+        state = GRAPH_SAVE_NOT_CONFIGURED
+    elif queued:
+        state = GRAPH_SAVE_PENDING
+    else:
+        state = GRAPH_SAVE_FAILED
+    return {
+        "graph_saved": bool(saved),
+        "graph_pending": state == GRAPH_SAVE_PENDING,
+        "graph_state": state,
+        "graph_save": GRAPH_SAVE_LABEL[state],
+        "graph_error": error if not saved else None,
+    }
+
 
 @dataclass(frozen=True)
 class GraphOutboxItem:
@@ -226,11 +284,16 @@ def replay_graph_outbox_items(
     neo4j_password: str,
     neo4j_database: str | None = None,
     limit: int = 25,
+    policy: Any | None = None,
 ) -> dict[str, Any]:
     """Replay due outbox items to Neo4j.
 
     Supports capture writes and meeting completions. Meeting completions and
     voiceprints survive Neo4j outages via the outbox (LLD §3.1 W-11).
+
+    The sweep runs on the background reconciliation thread, so it uses the same
+    short driver timeouts and hard ceiling as the request path: one hung item can
+    no longer stall every item behind it.
     """
     due_items = outbox.list_due(limit=limit)
     if not due_items:
@@ -262,6 +325,7 @@ def replay_graph_outbox_items(
                     duration_ms=p.get("duration_ms"),
                     metadata=p.get("metadata") or {},
                     context=p.get("context") or {},
+                    policy=policy,
                 )
             elif item.kind == "meeting":
                 p = item.payload
@@ -276,10 +340,11 @@ def replay_graph_outbox_items(
                     num_speakers=p.get("num_speakers") or 0,
                     summary=p.get("summary"),
                     database=neo4j_database,
+                    policy=policy,
                 )
             outbox.mark_succeeded(item.id)
             succeeded += 1
-        except Exception as exc:  # pragma: no cover - exercised with mocked integrations later
+        except Exception as exc:
             failed += 1
             error = f"{type(exc).__name__}: {exc}"
             outbox.mark_failed(item.id, error)

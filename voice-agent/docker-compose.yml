@@ -1,6 +1,27 @@
 x-sophia-env: &sophia-env
   # Sophia talks only to the strict-offline auto-router gateway. It does not
   # discover or call fleet nodes directly.
+
+  # === Mandatory secrets (compose fail-fast) ===
+  # ${VAR:?msg} makes `docker compose up` refuse to render the file when the
+  # variable is unset OR empty, so a missing secret is a startup error instead
+  # of a silently-insecure service:
+  #   SOPHIA_ENROLLMENT_TOKEN - gate for POST /voiceprints/enroll. Without it
+  #     that endpoint accepts anonymous requests from anything that can reach
+  #     port 8765 (any tailnet device), which is voice-profile poisoning.
+  #   SOPHIA_SESSION_SECRET   - HMAC key for the console session cookie
+  #     (server/auth_session.py). Unset falls back to the literal
+  #     "insecure-dev-secret-change-me", so any cookie minted that way is
+  #     forgeable by anyone who has read this repo.
+  #   SOPHIA_APP_PASSWORD     - console login passphrase. Unset falls back to
+  #     the literal "sophia".
+  # Bootstrap: cp .env.example .env, then fill the three REQUIRED SECRETS
+  # section (openssl rand -hex 32 for each). Nothing below this block needs a
+  # secret, so a dev bootstrap is exactly three generated values.
+  SOPHIA_ENROLLMENT_TOKEN: ${SOPHIA_ENROLLMENT_TOKEN:?set in .env - see .env.example}
+  SOPHIA_SESSION_SECRET: ${SOPHIA_SESSION_SECRET:?set in .env - see .env.example}
+  SOPHIA_APP_PASSWORD: ${SOPHIA_APP_PASSWORD:?set in .env - see .env.example}
+
   SOPHIA_VOICE_URL: http://127.0.0.1:8765
   ASSISTX_VOICE_WEBHOOK_BASE_URL: ${ASSISTX_VOICE_WEBHOOK_BASE_URL:-http://host.docker.internal:8000}
   ASSISTX_VOICE_WEBHOOK_SECRET: ${ASSISTX_VOICE_WEBHOOK_SECRET:-}
@@ -20,7 +41,38 @@ x-sophia-env: &sophia-env
   SOPHIA_LLM_TIMEOUT: ${SOPHIA_LLM_TIMEOUT:-60}
   SOPHIA_TASK_TIMEOUT: ${SOPHIA_TASK_TIMEOUT:-60}
   SOPHIA_TASK_EXTRACT_TIMEOUT: ${SOPHIA_TASK_EXTRACT_TIMEOUT:-30}
-  SOPHIA_OWNER_OVERRIDE_ENABLED: ${SOPHIA_OWNER_OVERRIDE_ENABLED:-true}
+
+  # Meeting admission control. Concurrency is capped because diarization +
+  # per-segment whisper is heavy CPU work and this container is CPU-only;
+  # a saturated queue refuses the upload with 429 (meeting_queue_full) rather
+  # than queueing unbounded work. See .env.example for tuning notes.
+  SOPHIA_MEETING_MAX_CONCURRENCY: ${SOPHIA_MEETING_MAX_CONCURRENCY:-1}
+  SOPHIA_MEETING_MAX_QUEUE: ${SOPHIA_MEETING_MAX_QUEUE:-2}
+  SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS: ${SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS:-30}
+
+  # Server-side trusted voice sessions (GET /session/status, POST /session/clear).
+  # An accepted /auth/verify writes a session with this TTL; expired rows are
+  # deleted on read and the server stays authoritative over any browser cache.
+  SOPHIA_TRUSTED_SESSION_ENABLED: ${SOPHIA_TRUSTED_SESSION_ENABLED:-true}
+  SOPHIA_TRUSTED_SESSION_TTL_MINUTES: ${SOPHIA_TRUSTED_SESSION_TTL_MINUTES:-10}
+  # Owner override is an *optional admin* feature (append reviewed owner clips
+  # to a voiceprint), so it is not in the mandatory block above - forcing every
+  # deployment to mint an admin key would tax dev bootstrap for no security
+  # gain. It is instead fail-closed by default: the previous default was `true`,
+  # which shipped "override enabled, token empty" out of the box.
+  #
+  # Position: the feature is DISABLED unless an operator opts in, and opting in
+  # requires a token. We require the token rather than silently auto-disabling
+  # the feature because an explicit SOPHIA_OWNER_OVERRIDE_ENABLED=true with no
+  # token is a configuration mistake the operator must see, not something to
+  # paper over. Compose interpolation cannot express that pairing, so the rest
+  # is enforced where the request actually lands, consistently:
+  #   - POST /voiceprints/owner-override-enroll -> 503 (key not configured)
+  #   - `voice-agent owner-override-enroll` CLI -> hard error, exit 1
+  #   - /readyz + /status -> checks.owner_override degraded, never blocking,
+  #     because capture/verify must keep working while admin enrollment is off
+  # See tests/test_compose_secrets_contract.py.
+  SOPHIA_OWNER_OVERRIDE_ENABLED: ${SOPHIA_OWNER_OVERRIDE_ENABLED:-false}
   SOPHIA_OWNER_OVERRIDE_TOKEN: ${SOPHIA_OWNER_OVERRIDE_TOKEN:-}
   ASSISTX_BASIC_AUTH_USER: ${ASSISTX_BASIC_AUTH_USER:-admin}
   ASSISTX_BASIC_AUTH_PASS: ${ASSISTX_BASIC_AUTH_PASS:-change-me}
@@ -54,9 +106,14 @@ services:
       - /media/scott/NAS5/fileserver:/nas-fileserver:ro
       - /home/scott/.config/sophia/neo4j_password:/run/secrets/neo4j_password:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/healthz"]
+      # /readyz (not /healthz): liveness only proves uvicorn answers, readiness
+      # also proves artifacts/registry DB/capture dir are writable and the
+      # protocol + model config are usable. start-period keeps cold starts
+      # (model + sqlite init) from flapping the container as unhealthy.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/readyz"]
       interval: 30s
-      timeout: 3s
+      timeout: 5s
+      start_period: 60s
       retries: 3
 
   graph-outbox-worker:
@@ -80,6 +137,9 @@ services:
       - "host.docker.internal:host-gateway"
     volumes: *sophia-volumes
     restart: unless-stopped
+    # No HTTP server in this container: the image healthcheck would always fail.
+    healthcheck:
+      disable: true
     depends_on:
       - sophia-voice
 
@@ -104,6 +164,9 @@ services:
       - "host.docker.internal:host-gateway"
     volumes: *sophia-volumes
     restart: unless-stopped
+    # No HTTP server in this container: the image healthcheck would always fail.
+    healthcheck:
+      disable: true
     depends_on:
       - sophia-voice
 

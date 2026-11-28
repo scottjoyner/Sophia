@@ -4,8 +4,41 @@ import logging
 from typing import Any
 
 from ..util.embed_text import EMBEDDING_FIELD, embedding_payload
+from .neo4j_write_policy import (
+    GRAPH_WRITE_POLICY,
+    GraphWriteOutcome,
+    GraphWritePolicy,
+    GraphWriteTimeout,
+    graph_driver,
+    graph_query,
+    guarded_graph_call,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _write_endpoint(uri: str, user: str, database: str | None) -> tuple[str, str, str, str | None]:
+    """Circuit-breaker key for writes to one database on one endpoint."""
+    return ("write", uri, user, database)
+
+
+def _read_endpoint(uri: str, user: str, database: str | None) -> tuple[str, str, str, str | None]:
+    """Circuit-breaker key for reads.
+
+    Reads and writes are keyed separately on purpose: a graph that answers
+    ``MATCH``es but rejects ``MERGE``s must still get captures through, and a
+    failing read must not shunt the write path into the outbox.
+    """
+    return ("read", uri, user, database)
+
+
+def _raise_write_failure(outcome: GraphWriteOutcome) -> None:
+    """Turn a non-ok bounded write into the exception the request path expects."""
+    if outcome.timed_out:
+        raise GraphWriteTimeout(outcome.error or "graph write timed out")
+    if outcome.exc is not None:
+        raise outcome.exc
+    raise RuntimeError(outcome.error or "graph write failed")
 
 
 def collect_audio_paths_from_neo4j(
@@ -17,13 +50,10 @@ def collect_audio_paths_from_neo4j(
     speaker_name: str | None = None,
     database: str | None = None,
     limit: int = 200,
+    policy: GraphWritePolicy | None = None,
 ) -> list[str]:
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("neo4j driver not installed") from exc
-
-    driver = GraphDatabase.driver(uri, auth=(user, password))
+    active = policy or GRAPH_WRITE_POLICY
+    driver = graph_driver(uri, user, password, policy=active)
     files: list[str] = []
     with driver.session(database=database) as session:
         if speaker_node_id:
@@ -67,6 +97,7 @@ def mark_audio_files_enrolled(
     enrolled_user_id: str,
     version_id: str,
     database: str | None = None,
+    policy: GraphWritePolicy | None = None,
 ) -> int:
     """Advance ``AudioFile`` nodes from ``pending`` to ``enrolled`` after a
     successful auto-ingest enrollment, recording which voiceprint owns them.
@@ -79,16 +110,12 @@ def mark_audio_files_enrolled(
     paths = [str(p) for p in paths if p]
     if not paths or not password:
         return 0
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("neo4j driver not installed") from exc
-
-    driver = GraphDatabase.driver(uri, auth=(user, password))
+    driver = graph_driver(uri, user, password, policy=policy)
     try:
         with driver.session(database=database) as session:
             result = session.run(
-                """
+                graph_query(
+                    """
                 MATCH (file:AudioFile)
                 WHERE file.storage_tier = 'ssd_staging'
                   AND file.ingest_status = 'pending'
@@ -100,6 +127,8 @@ def mark_audio_files_enrolled(
                     file.updated_at = datetime()
                 RETURN count(file) AS advanced
                 """,
+                    policy=policy,
+                ),
                 paths=paths,
                 user_id=enrolled_user_id,
                 version_id=version_id,
@@ -124,15 +153,22 @@ def save_capture_to_neo4j(
     metadata: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
     outbox: Any | None = None,
+    policy: GraphWritePolicy | None = None,
 ) -> None:
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("neo4j driver not installed") from exc
+    """Write one capture into the memory graph, bounded by the write policy.
+
+    Contract with the request path (unchanged): returns ``None`` when the graph
+    committed the capture, and raises otherwise. A timeout raises
+    :class:`GraphWriteTimeout` (a ``RuntimeError``) so the caller reports
+    ``graph_saved: false`` and queues the capture in the graph outbox instead of
+    reporting a capture as saved when it is not in the graph.
+    """
+    active = policy or GRAPH_WRITE_POLICY
 
     import json
 
     metadata = metadata or {}
+    write_context = context or {}
     # W-16: vector embedding for the capture (schema field EMBEDDING_FIELD).
     # Empty when no embedder is available — the vector index backfills later.
     capture_embedding = embedding_payload(transcript or "").get(EMBEDDING_FIELD)
@@ -207,40 +243,55 @@ def save_capture_to_neo4j(
     )
     """
 
+    def write_capture() -> None:
+        driver = graph_driver(uri, user, password, policy=active)
+        try:
+            with driver.session(database=database) as session:
+                # ``consume()`` is explicit on purpose: an unconsumed auto-commit
+                # result is only drained best-effort by ``Session.close()``, and
+                # that drain swallows its own errors — a write that fails during
+                # session close would otherwise be reported as saved.
+                session.run(
+                    graph_query(query, policy=active),
+                    user_id=user_id,
+                    capture_id=capture_id,
+                    client_capture_id=client_capture_id,
+                    capture_dedupe_key=capture_dedupe_key,
+                    transcript_id=transcript_id,
+                    transcript=transcript,
+                    audio_path=audio_path,
+                    content_type=content_type,
+                    duration_ms=duration_ms,
+                    metadata_json=json.dumps(metadata, ensure_ascii=False),
+                    context_json=json.dumps(write_context, ensure_ascii=False),
+                    device_id=str(write_context.get("device_id") or ""),
+                    device_fingerprint=str(write_context.get("device_fingerprint") or ""),
+                    client_ip=str(write_context.get("client_ip") or ""),
+                    user_agent=str(write_context.get("user_agent") or ""),
+                    language=str(write_context.get("language") or ""),
+                    timezone=str(write_context.get("timezone") or ""),
+                    platform=str(write_context.get("platform") or ""),
+                    location_lat=write_context.get("location_lat"),
+                    location_lng=write_context.get("location_lng"),
+                    location_accuracy_m=write_context.get("location_accuracy_m"),
+                    activity_context=str(write_context.get("activity_context") or ""),
+                    intent=str(write_context.get("intent") or ""),
+                    intent_confidence=write_context.get("intent_confidence"),
+                    intent_source=str(write_context.get("intent_source") or ""),
+                    embedding=capture_embedding,
+                ).consume()
+        finally:
+            driver.close()
+
     try:
-        driver = GraphDatabase.driver(uri, auth=(user, password))
-        with driver.session(database=database) as session:
-            context = context or {}
-            session.run(
-                query,
-                user_id=user_id,
-                capture_id=capture_id,
-                client_capture_id=client_capture_id,
-                capture_dedupe_key=capture_dedupe_key,
-                transcript_id=transcript_id,
-                transcript=transcript,
-                audio_path=audio_path,
-                content_type=content_type,
-                duration_ms=duration_ms,
-                metadata_json=json.dumps(metadata, ensure_ascii=False),
-                context_json=json.dumps(context, ensure_ascii=False),
-                device_id=str(context.get("device_id") or ""),
-                device_fingerprint=str(context.get("device_fingerprint") or ""),
-                client_ip=str(context.get("client_ip") or ""),
-                user_agent=str(context.get("user_agent") or ""),
-                language=str(context.get("language") or ""),
-                timezone=str(context.get("timezone") or ""),
-                platform=str(context.get("platform") or ""),
-                location_lat=context.get("location_lat"),
-                location_lng=context.get("location_lng"),
-                location_accuracy_m=context.get("location_accuracy_m"),
-                activity_context=str(context.get("activity_context") or ""),
-                intent=str(context.get("intent") or ""),
-                intent_confidence=context.get("intent_confidence"),
-                intent_source=str(context.get("intent_source") or ""),
-                embedding=capture_embedding,
-            )
-        driver.close()
+        outcome = guarded_graph_call(
+            _write_endpoint(uri, user, database),
+            write_capture,
+            policy=active,
+            label=f"capture write {capture_id}",
+        )
+        if not outcome.ok:
+            _raise_write_failure(outcome)
     except Exception as exc:
         if outbox is not None:
             try:
@@ -272,6 +323,7 @@ def lookup_capture_by_client_capture_id(
     *,
     client_capture_id: str,
     database: str | None = None,
+    policy: GraphWritePolicy | None = None,
 ) -> dict[str, Any]:
     """Look up a SophiaCapture in Neo4j by browser client_capture_id.
 
@@ -283,16 +335,14 @@ def lookup_capture_by_client_capture_id(
         return {"ok": False, "found": False, "error": "client_capture_id is required"}
     if not password:
         return {"ok": False, "found": False, "error": "Neo4j password not configured", "client_capture_id": clean}
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("neo4j driver not installed") from exc
 
-    driver = GraphDatabase.driver(uri, auth=(user, password))
-    try:
-        with driver.session(database=database) as session:
-            record = session.run(
-                """
+    def lookup() -> Any:
+        driver = graph_driver(uri, user, password, policy=policy)
+        try:
+            with driver.session(database=database) as session:
+                return session.run(
+                    graph_query(
+                        """
                 MATCH (capture:SophiaCapture {dedupe_key: $dedupe_key})
                 RETURN capture.capture_id AS capture_id,
                        capture.client_capture_id AS client_capture_id,
@@ -301,10 +351,31 @@ def lookup_capture_by_client_capture_id(
                        capture.updated_at AS updated_at
                 LIMIT 1
                 """,
-                dedupe_key=f"client:{clean}",
-            ).single()
-    finally:
-        driver.close()
+                        policy=policy,
+                    ),
+                    dedupe_key=f"client:{clean}",
+                ).single()
+        finally:
+            driver.close()
+
+    outcome = guarded_graph_call(
+        _read_endpoint(uri, user, database),
+        lookup,
+        policy=policy,
+        label=f"capture lookup {clean}",
+    )
+    if not outcome.ok:
+        return {
+            "ok": True,
+            "found": False,
+            "client_capture_id": clean,
+            # Not an error: the caller reconciles against the local store and the
+            # outbox, so an unreachable graph means "unknown yet", not "lost".
+            "graph_saved": False,
+            "graph_pending": True,
+            "graph_error": outcome.error,
+        }
+    record = outcome.value
 
     if not record:
         return {"ok": True, "found": False, "client_capture_id": clean}
@@ -333,22 +404,28 @@ def save_meeting_to_neo4j(
     num_speakers: int,
     summary: str | None = None,
     database: str | None = None,
+    policy: GraphWritePolicy | None = None,
 ) -> dict:
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:
-        raise RuntimeError("neo4j driver not installed") from exc
+    """Persist a completed meeting and its segments.
 
-    driver = GraphDatabase.driver(uri, auth=(user, password))
-    segment_nodes = []
-    with driver.session(database=database) as session:
-        for i, seg in enumerate(segments):
-            seg_id = f"{meeting_id}_seg_{i}"
-            speaker_label = seg.get("name", f"Speaker {seg.get('speaker', 0) + 1}")
-            # W-16: vector embedding for the segment transcript (empty if no embedder).
-            seg_embedding = embedding_payload(seg.get("transcript", "")).get(EMBEDDING_FIELD)
-            session.run(
-                """
+    Runs behind the same bounded/short-circuited write gate as captures, so a slow
+    graph delays the meeting task by at most the request ceiling and then lands in
+    the graph outbox instead of losing the transcript.
+    """
+
+    def write_meeting() -> dict:
+        driver = graph_driver(uri, user, password, policy=policy)
+        segment_nodes = []
+        try:
+            with driver.session(database=database) as session:
+                for i, seg in enumerate(segments):
+                    seg_id = f"{meeting_id}_seg_{i}"
+                    speaker_label = seg.get("name", f"Speaker {seg.get('speaker', 0) + 1}")
+                    # W-16: vector embedding for the segment transcript (empty if no embedder).
+                    seg_embedding = embedding_payload(seg.get("transcript", "")).get(EMBEDDING_FIELD)
+                    session.run(
+                        graph_query(
+                            """
                 MERGE (seg:MeetingSegment {id: $seg_id})
                 SET seg.start_s = $start,
                     seg.end_s = $end,
@@ -361,54 +438,74 @@ def save_meeting_to_neo4j(
                     seg.embedding = $embedding,
                     seg.created_at = datetime()
                 """,
-                seg_id=seg_id,
-                start=float(seg["start"]),
-                end=float(seg["end"]),
-                speaker_label=speaker_label,
-                speaker_idx=int(seg.get("speaker", 0)),
-                transcript=seg.get("transcript", ""),
-                confidence=float(seg.get("confidence", 0)),
-                meeting_id=meeting_id,
-                i=i,
-                embedding=seg_embedding,
-            )
-            segment_nodes.append(seg_id)
+                            policy=policy,
+                        ),
+                        seg_id=seg_id,
+                        start=float(seg["start"]),
+                        end=float(seg["end"]),
+                        speaker_label=speaker_label,
+                        speaker_idx=int(seg.get("speaker", 0)),
+                        transcript=seg.get("transcript", ""),
+                        confidence=float(seg.get("confidence", 0)),
+                        meeting_id=meeting_id,
+                        i=i,
+                        embedding=seg_embedding,
+                    ).consume()
+                    segment_nodes.append(seg_id)
 
-        # W-16: vector embedding for the full meeting transcript (empty if no embedder).
-        meeting_embedding = embedding_payload(transcript or "").get(EMBEDDING_FIELD)
-        result = session.run(
-            """
-            MERGE (m:Meeting {id: $meeting_id})
-            SET m.duration_s = $duration_s,
-                m.num_speakers = $num_speakers,
-                m.transcript = $transcript,
-                m.summary = $summary,
-                m.embedding = $embedding,
-                m.created_at = datetime()
-            RETURN m
-            """,
-            meeting_id=meeting_id,
-            duration_s=duration_s,
-            num_speakers=num_speakers,
-            transcript=transcript,
-            summary=summary or "",
-            embedding=meeting_embedding,
-        )
-        result.single()
+                # W-16: vector embedding for the full meeting transcript (empty if no embedder).
+                meeting_embedding = embedding_payload(transcript or "").get(EMBEDDING_FIELD)
+                result = session.run(
+                    graph_query(
+                        """
+                MERGE (m:Meeting {id: $meeting_id})
+                SET m.duration_s = $duration_s,
+                    m.num_speakers = $num_speakers,
+                    m.transcript = $transcript,
+                    m.summary = $summary,
+                    m.embedding = $embedding,
+                    m.created_at = datetime()
+                RETURN m
+                """,
+                        policy=policy,
+                    ),
+                    meeting_id=meeting_id,
+                    duration_s=duration_s,
+                    num_speakers=num_speakers,
+                    transcript=transcript,
+                    summary=summary or "",
+                    embedding=meeting_embedding,
+                )
+                result.single()
 
-        for seg_id in segment_nodes:
-            session.run(
-                """
+                for seg_id in segment_nodes:
+                    session.run(
+                        graph_query(
+                            """
                 MATCH (m:Meeting {id: $meeting_id})
                 MATCH (seg:MeetingSegment {id: $seg_id})
                 MERGE (m)-[:HAS_SEGMENT]->(seg)
                 """,
-                meeting_id=meeting_id,
-                seg_id=seg_id,
-            )
+                            policy=policy,
+                        ),
+                        meeting_id=meeting_id,
+                        seg_id=seg_id,
+                    ).consume()
+        finally:
+            # A failed write used to leak the driver here; on a dead graph that
+            # leaked a connection pool per attempt.
+            driver.close()
+        return {"meeting_id": meeting_id, "segment_count": len(segment_nodes)}
 
-    driver.close()
-    return {"meeting_id": meeting_id, "segment_count": len(segment_nodes)}
+    outcome = guarded_graph_call(
+        _write_endpoint(uri, user, database),
+        write_meeting,
+        policy=policy,
+        label=f"meeting write {meeting_id}",
+    )
+    if not outcome.ok:
+        _raise_write_failure(outcome)
+    return outcome.value
 
 
 def list_recent_captures(
@@ -419,20 +516,19 @@ def list_recent_captures(
     database: str | None = None,
     limit: int = 50,
     user_id: str | None = None,
+    policy: GraphWritePolicy | None = None,
 ) -> list[dict[str, Any]]:
     """Return recent SophiaCapture nodes for the mobile Thoughts feed."""
-    try:
-        from neo4j import GraphDatabase
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("neo4j driver not installed") from exc
-
     limit = max(1, min(int(limit), 200))
     user_filter = "WHERE capture.user_id = $user_id" if user_id else ""
-    driver = GraphDatabase.driver(uri, auth=(user, password))
-    try:
-        with driver.session(database=database) as session:
-            records = session.run(
-                f"""
+
+    def fetch() -> list[dict[str, Any]]:
+        driver = graph_driver(uri, user, password, policy=policy)
+        try:
+            with driver.session(database=database) as session:
+                return session.run(
+                    graph_query(
+                        f"""
                 MATCH (capture:SophiaCapture)
                 {user_filter}
                 RETURN capture.capture_id AS capture_id,
@@ -446,11 +542,26 @@ def list_recent_captures(
                 ORDER BY capture.created_at DESC
                 LIMIT $limit
                 """,
-                limit=limit,
-                user_id=user_id or "",
-            ).data()
-    finally:
-        driver.close()
+                        policy=policy,
+                    ),
+                    limit=limit,
+                    user_id=user_id or "",
+                ).data()
+        finally:
+            driver.close()
+
+    # The caller (``/captures``) reports an unreachable graph as an error rather than
+    # as an empty feed, so the exception is re-raised — but it now arrives at the
+    # ceiling instead of after the driver's 30 s default.
+    outcome = guarded_graph_call(
+        _read_endpoint(uri, user, database),
+        fetch,
+        policy=policy,
+        label="list recent captures",
+    )
+    if not outcome.ok:
+        _raise_write_failure(outcome)
+    records = list(outcome.value or [])
 
     out = []
     for r in records:

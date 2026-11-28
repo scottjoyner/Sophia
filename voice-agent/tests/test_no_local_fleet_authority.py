@@ -5,7 +5,6 @@ from pathlib import Path
 from voice_agent.config import AppConfig, load_config
 from voice_agent.server.assistant import Assistant
 
-
 _RETIRED_ENV_VARS = (
     "SOPHIA_FLEET_DISCOVERY",
     "SOPHIA_LOCAL_FLEET_DISCOVERY",

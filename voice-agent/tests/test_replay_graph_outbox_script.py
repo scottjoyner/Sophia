@@ -3,14 +3,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from voice_agent.server.graph_outbox import GraphOutbox
+from voice_agent.server.graph_outbox import OUTBOX_DB_NAME, GraphOutbox
 
 
 def test_replay_graph_outbox_script_reports_missing_neo4j_password(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     script = repo / "voice-agent" / "scripts" / "replay_graph_outbox.py"
     artifacts = tmp_path / "runs"
-    outbox = GraphOutbox(artifacts / "graph_outbox.sqlite")
+    # Must be the same file the server writes; the script used to look for a
+    # standalone graph_outbox.sqlite and so silently replayed an empty database.
+    outbox = GraphOutbox(artifacts / OUTBOX_DB_NAME)
     outbox.enqueue(
         kind="capture",
         idempotency_key="capture:test",

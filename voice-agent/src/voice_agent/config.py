@@ -28,6 +28,11 @@ class AuthConfig(BaseModel):
     adaptive_threshold_margin: float = 0.05
     session_cookie_samesite: str = "lax"
     session_cookie_secure: bool | None = None
+    # Trusted voice sessions (reliability plan P0.1): the server-side store the
+    # browser cache optimistically mirrors. Disabling it turns /auth/verify back
+    # into a stateless check and makes /session/status report trusted=false.
+    trusted_session_enabled: bool = True
+    trusted_session_ttl_minutes: float = 10.0
 
 
 class STTConfig(BaseModel):
@@ -92,6 +97,31 @@ class ServerConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     max_memory_gb: float = 8.0
     allow_hf_downloads: bool = False
+    # Uploaded audio is normalised to 16 kHz mono wav through ffmpeg. Disable
+    # only on deployments that accept wav uploads exclusively: every conversion
+    # path then refuses non-wav uploads with an actionable 503 instead of
+    # shelling out, and readiness reports a missing ffmpeg as a non-blocking
+    # signal instead of failing.
+    audio_conversion_enabled: bool = True
+    # Meeting task retention (reliability plan §2). The task table is bounded on
+    # both axes so it cannot accumulate forever; in-flight tasks are never
+    # pruned, and interrupted ones are reconciled at startup.
+    meeting_task_ttl_hours: float = 24.0
+    meeting_task_max_retained: int = 200
+    # Bounded worker queue for meeting processing (reliability plan §2 / P1.2).
+    # Diarization + whisper are CPU/RAM hungry and the box is CPU-only, so one
+    # meeting runs at a time and a couple may wait; anything beyond that is shed
+    # with 429 instead of queued. Defaults are deliberately serial: an in-flight
+    # meeting holds the whole decoded clip as float32 PCM (~0.9 GB at the 4h
+    # policy ceiling), so a second concurrent job is how this container runs out
+    # of memory. A queued job only holds its staged upload on disk, which is why a
+    # small waiting room is affordable.
+    meeting_max_concurrency: int = 1
+    meeting_max_queue: int = 2
+    # Floor for the ``Retry-After`` header on a saturated queue. It is a hint, not
+    # a promise: the honest answer for "a slot freed" is "unknown", so this stays
+    # small enough that a retry is cheap.
+    meeting_queue_retry_after_seconds: float = 30.0
 
 
 class ReconciliationConfig(BaseModel):
@@ -116,6 +146,23 @@ class Neo4jConfig(BaseModel):
     # "neo4j" and any control-plane writes target "assistx".
     database: str = "neo4j"
     default_speaker_name: str | None = None
+    # Graph timeouts (reliability plan §7). Graph calls run synchronously inside
+    # request handlers, so they are bounded twice: the driver gets explicit
+    # connect/transaction timeouts, and the caller gets a hard wall so a hung
+    # graph cannot stall capture/verify. Defaults are tuned for the deployed
+    # shape (Neo4j one hop away on the compose network): a healthy connect is
+    # milliseconds and a write is a single MERGE, so ~2 s to connect and ~4 s for
+    # the whole operation is generous while staying under the "did it hang?"
+    # threshold of an interactive request. The old behaviour was the driver's
+    # 30 s default for connects and *no* bound at all once the socket was up.
+    connect_timeout_seconds: float = 2.0
+    transaction_timeout_seconds: float = 3.0
+    # Hard ceiling on one graph operation reached from a request path. On
+    # timeout the write is treated as failed and queued in the graph outbox.
+    request_timeout_seconds: float = 4.0
+    # How long an endpoint stays short-circuited after a failed graph call, so a
+    # sustained outage is not paid for again on every request.
+    circuit_open_seconds: float = 5.0
 
 
 class AppConfig(BaseModel):
@@ -149,6 +196,37 @@ def _read_secret_file(path: str | None) -> str | None:
 
 
 def _apply_env(config: AppConfig) -> AppConfig:
+    runtime_update = {}
+    if os.getenv("SOPHIA_ALLOW_HF_DOWNLOADS"):
+        runtime_update["allow_hf_downloads"] = os.environ["SOPHIA_ALLOW_HF_DOWNLOADS"].lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if os.getenv("SOPHIA_MAX_MEMORY_GB"):
+        runtime_update["max_memory_gb"] = float(os.environ["SOPHIA_MAX_MEMORY_GB"])
+    if os.getenv("SOPHIA_AUDIO_CONVERSION_ENABLED"):
+        runtime_update["audio_conversion_enabled"] = os.environ["SOPHIA_AUDIO_CONVERSION_ENABLED"].lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if os.getenv("SOPHIA_MEETING_TASK_TTL_HOURS"):
+        runtime_update["meeting_task_ttl_hours"] = float(os.environ["SOPHIA_MEETING_TASK_TTL_HOURS"])
+    if os.getenv("SOPHIA_MEETING_TASK_MAX_RETAINED"):
+        runtime_update["meeting_task_max_retained"] = int(os.environ["SOPHIA_MEETING_TASK_MAX_RETAINED"])
+    if os.getenv("SOPHIA_MEETING_MAX_CONCURRENCY"):
+        runtime_update["meeting_max_concurrency"] = int(os.environ["SOPHIA_MEETING_MAX_CONCURRENCY"])
+    if os.getenv("SOPHIA_MEETING_MAX_QUEUE"):
+        runtime_update["meeting_max_queue"] = int(os.environ["SOPHIA_MEETING_MAX_QUEUE"])
+    if os.getenv("SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS"):
+        runtime_update["meeting_queue_retry_after_seconds"] = float(
+            os.environ["SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS"]
+        )
+    if runtime_update:
+        config.runtime = config.runtime.model_copy(update=runtime_update)
     update = {}
     if os.getenv("NEO4J_URI"):
         update["uri"] = os.environ["NEO4J_URI"]
@@ -162,6 +240,14 @@ def _apply_env(config: AppConfig) -> AppConfig:
         update["database"] = os.environ["NEO4J_DATABASE"]
     if os.getenv("NEO4J_DEFAULT_SPEAKER"):
         update["default_speaker_name"] = os.environ["NEO4J_DEFAULT_SPEAKER"]
+    if os.getenv("NEO4J_CONNECT_TIMEOUT_SECONDS"):
+        update["connect_timeout_seconds"] = float(os.environ["NEO4J_CONNECT_TIMEOUT_SECONDS"])
+    if os.getenv("NEO4J_TRANSACTION_TIMEOUT_SECONDS"):
+        update["transaction_timeout_seconds"] = float(os.environ["NEO4J_TRANSACTION_TIMEOUT_SECONDS"])
+    if os.getenv("NEO4J_REQUEST_TIMEOUT_SECONDS"):
+        update["request_timeout_seconds"] = float(os.environ["NEO4J_REQUEST_TIMEOUT_SECONDS"])
+    if os.getenv("NEO4J_CIRCUIT_OPEN_SECONDS"):
+        update["circuit_open_seconds"] = float(os.environ["NEO4J_CIRCUIT_OPEN_SECONDS"])
     if update:
         config.neo4j = config.neo4j.model_copy(update=update)
     if config.neo4j.password is None and config.neo4j.password_file:
@@ -242,6 +328,15 @@ def _apply_env(config: AppConfig) -> AppConfig:
         auth_update["adaptive_threshold_alpha"] = float(os.environ["SOPHIA_ADAPTIVE_THRESHOLD_ALPHA"])
     if os.getenv("SOPHIA_ADAPTIVE_THRESHOLD_MARGIN"):
         auth_update["adaptive_threshold_margin"] = float(os.environ["SOPHIA_ADAPTIVE_THRESHOLD_MARGIN"])
+    if os.getenv("SOPHIA_TRUSTED_SESSION_ENABLED"):
+        auth_update["trusted_session_enabled"] = os.environ["SOPHIA_TRUSTED_SESSION_ENABLED"].lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if os.getenv("SOPHIA_TRUSTED_SESSION_TTL_MINUTES"):
+        auth_update["trusted_session_ttl_minutes"] = float(os.environ["SOPHIA_TRUSTED_SESSION_TTL_MINUTES"])
     if auth_update:
         config.auth = config.auth.model_copy(update=auth_update)
     if config.auth.owner_override_token is None and config.auth.owner_override_token_file:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -90,15 +91,36 @@ def _build_candidate(record: dict[str, object], score: float, threshold: float) 
 
 
 def verify_audio_segment(
-    config: AppConfig, session_id: str, user_id: str, samples: np.ndarray, sample_rate: int
+    config: AppConfig,
+    session_id: str,
+    user_id: str,
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    registry: VoiceprintRegistry | None = None,
+    embedder: SpeakerEmbedder | None = None,
+    precomputed_embedding: Sequence[float] | None = None,
 ) -> dict[str, object]:
-    registry = VoiceprintRegistry(Path(config.paths.artifacts_dir) / "results.sqlite", config)
-    embedder = SpeakerEmbedder()
+    """Score ``samples`` against ``user_id``'s enrolled voiceprints.
+
+    ``registry`` / ``embedder`` / ``precomputed_embedding`` are optional
+    injection points for offline evaluation harnesses (``auth.verification_eval``)
+    that need to reuse an already-loaded model or cached embeddings. When they are
+    omitted the behaviour is exactly the original: build a registry from the
+    artifacts dir, load the ECAPA-TDNN embedder, and embed the audio here.
+    """
+    if registry is None:
+        registry = VoiceprintRegistry(Path(config.paths.artifacts_dir) / "results.sqlite", config)
     challenge_phrase = None
     if config.auth.require_challenge:
         challenge_phrase = random_phrase(config.auth.challenge_phrases_file)
 
-    embedding = np.array(embedder.embed(samples, sample_rate), dtype=float)
+    if precomputed_embedding is not None:
+        embedding = np.asarray(precomputed_embedding, dtype=float)
+    else:
+        if embedder is None:
+            embedder = SpeakerEmbedder()
+        embedding = np.array(embedder.embed(samples, sample_rate), dtype=float)
     active_records = registry.get_all_for_user(user_id)
     active_candidates: list[tuple[float, dict[str, object]]] = []
     for record in active_records:

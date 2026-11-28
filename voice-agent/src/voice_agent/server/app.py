@@ -5,7 +5,11 @@ import hmac
 import json
 import logging
 import os
+import threading
 import uuid
+from collections import deque
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +34,12 @@ from ..auth.neo4j_ingest import (
     collect_audio_paths_from_neo4j,
     list_recent_captures,
     save_capture_to_neo4j,
+)
+from ..auth.neo4j_write_policy import (
+    GraphWritePolicy,
+    graph_driver,
+    graph_query,
+    guarded_graph_call,
 )
 from ..auth.registry import VoiceprintRegistry
 from ..auth.speaker_embedder import SpeakerEmbedder
@@ -66,18 +76,121 @@ from .auth_session import (
     login as auth_login_check,
 )
 from .events import EventBus, event_to_dict
+from .graph_outbox import graph_save_signal
+from .meeting_task_store import ACTIVE_STATUSES as MEETING_ACTIVE_STATUSES
+from .meeting_task_store import CANCELLED_ERROR as MEETING_CANCELLED_ERROR
+from .meeting_task_store import CANCELLED_STEP as MEETING_CANCELLED_STEP
+from .meeting_task_store import DEFAULT_MAX_RETAINED as DEFAULT_MEETING_TASK_MAX_RETAINED
+from .meeting_task_store import DEFAULT_TTL_MS as DEFAULT_MEETING_TASK_TTL_MS
 from .meeting_task_store import MeetingTaskStore
 from .protocols import build_protocol_adapter
-from .rate_limits import install_rate_limiter
+from .rate_limits import RateLimitRule, install_rate_limiter
+from .readiness import build_readiness_report, graph_write_status
 from .request_hardening import install_request_hardening
 from .session_manager import SessionManager
 from .templates_loader import load_template
+from .trusted_sessions import TrustedSessionStatus, TrustedSessionStore
+from .upload_limits import (
+    CAPTURE_AUDIO_POLICY,
+    LIVE_DIARIZE_MAX_BYTES,
+    MEETING_AUDIO_POLICY,
+    UPLOAD_ROUTE_POLICIES,
+    VERIFY_AUDIO_POLICY,
+    VOICEPRINT_AUDIO_POLICY,
+    WS_AUDIO_MAX_BYTES,
+    WS_CLOSE_TOO_BIG,
+    AudioConversionError,
+    UploadPolicy,
+    convert_audio_to_wav,
+    enforce_audio_duration,
+    install_upload_size_guard,
+    stream_upload_to_path,
+    upload_dest_path,
+)
 
 logger = logging.getLogger(__name__)
 
 # Module-level handle to the graph outbox so request handlers can enqueue
 # failed Neo4j writes for the reconciliation supervisor to replay.
 _graph_outbox = None
+
+# Event types streamed over the per-task meeting websocket, and the idle
+# keepalive interval (seconds) after which a ping frame is emitted so dead
+# subscribers get reaped.
+MEETING_WS_EVENT_TYPES = frozenset({"meeting_progress", "meeting_speakers", "meeting_segment"})
+# "cancelled" is a third terminal step, distinct from "error": the meeting did not
+# fail, the user stopped it. Both UIs read `status`/`cancelled` off the settled
+# record, but the step is what closes the websocket stream.
+MEETING_WS_TERMINAL_STEPS = frozenset({"done", "error", MEETING_CANCELLED_STEP})
+MEETING_WS_KEEPALIVE_S = 15.0
+
+# Bounded meeting worker queue (reliability plan §2 / P1.2). The same numbers are
+# the RuntimeConfig defaults; they are repeated here so the queue can be built
+# (and reasoned about in tests) without a full config object.
+DEFAULT_MEETING_MAX_CONCURRENCY = 1
+DEFAULT_MEETING_MAX_QUEUE = 2
+DEFAULT_MEETING_QUEUE_RETRY_AFTER_SECONDS = 30
+
+# Envelope for a saturated queue: same shape as the rate limiter's 429, so one
+# client code path handles both. `Retry-After` is the only honest hint available
+# — the time until a slot frees depends on how long the running meeting takes.
+MEETING_QUEUE_FULL_ERROR = "meeting_queue_full"
+MEETING_QUEUE_FULL_DETAIL = (
+    "Meeting processing is saturated ({in_flight}/{max_concurrency} running, "
+    "{queued}/{max_queue} queued); retry in {retry_after_seconds}s"
+)
+
+# User-facing cancel (`POST /meeting/cancel`). Same envelope as the 429 above, so a
+# client has one error shape to read: `ok: false` + a stable `error` code + a
+# human-readable `detail`.
+MEETING_CANCEL_UNKNOWN = "meeting_task_unknown"
+MEETING_CANCEL_NOT_CANCELLABLE = "meeting_task_not_cancellable"
+MEETING_CANCEL_ACKNOWLEDGED = "cancel_requested"
+MEETING_CANCEL_RATE_LIMIT = RateLimitRule("/meeting/cancel", 30, 60)
+
+
+def _is_meeting_terminal(event) -> bool:
+    return (
+        event.type == "meeting_progress"
+        and event.payload.get("step") in MEETING_WS_TERMINAL_STEPS
+    )
+
+
+def _meeting_terminal_frame(task_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild the terminal ``meeting_progress`` frame for a settled task.
+
+    The event bus is process-local, so a task that finished before this client
+    attached — or that startup recovery reconciled to ``interrupted`` — has no
+    replayable terminal event. Without this the websocket would sit open emitting
+    keepalives for a task that will never progress again. The durable record is
+    the source of truth, so the terminal frame is synthesized from it; the client
+    still reads the full result from ``GET /meeting/status/{task_id}``.
+
+    A task the user cancelled keeps saying so here (``cancelled``), so a client
+    that attaches after the fact is told "stopped on purpose" rather than the
+    generic "error" a non-completed record would otherwise get.
+    """
+    status = str(record.get("status") or "error")
+    cancelled = bool(record.get("cancel_requested"))
+    if status == "completed":
+        step = "done"
+    elif cancelled:
+        step = MEETING_CANCELLED_STEP
+    else:
+        step = "error"
+    return {
+        "id": None,
+        "type": "meeting_progress",
+        "payload": {
+            "task_id": task_id,
+            "status": status,
+            "step": step,
+            "interrupted_step": record.get("step") or status,
+            "pct": int(record.get("progress_pct") or 0),
+            "cancelled": cancelled,
+            "error": record.get("error"),
+        },
+    }
 
 
 class IntentRequest(BaseModel):
@@ -119,6 +232,10 @@ class ChatRequest(BaseModel):
     messages: list[dict[str, Any]] = []
     session_id: str = "console"
     context: dict[str, Any] = {}
+
+
+class MeetingCancelRequest(BaseModel):
+    task_id: str = ""
 
 
 CAPTURE_PAGE = """<!doctype html>
@@ -218,6 +335,14 @@ CAPTURE_PAGE = """<!doctype html>
     audio { width: 100%; margin-top: 12px; }
     pre { overflow: auto; max-height: 220px; background: #071019; border: 1px solid #253140; border-radius: 8px; padding: 10px; color: #cbd5e1; }
     .hint { color: #9aa7b6; font-size: 13px; line-height: 1.4; margin-top: 8px; }
+    .pill.ok { border-color: #34d399; color: #6ee7b7; }
+    .pill.bad { border-color: #fb7185; color: #fda4af; }
+    .pill.warn { border-color: #fbbf24; color: #fcd34d; }
+    .pill.busy { border-color: #7dd3fc; color: #7dd3fc; }
+    .sophia-log-row { white-space: pre-wrap; word-break: break-word; }
+    .sophia-log-error { color: #fda4af; }
+    .sophia-log-warn { color: #fcd34d; }
+    .sophia-log-info { color: #64748b; }
     @media (max-width: 520px) { .row, .controls { grid-template-columns: 1fr; } header { display: block; } .pill { display: inline-block; margin-top: 12px; } }
   </style>
 </head>
@@ -229,8 +354,12 @@ CAPTURE_PAGE = """<!doctype html>
       <div class="sub">Mobile recorder, transcript capture, memory graph ingest, and owner voiceprint recovery.</div>
     </div>
     <div class="status-bar">
+      <div id="statusPill" class="pill busy">state: connecting...</div>
+      <div id="netPill" class="pill">net: ...</div>
       <div id="graph" class="pill graph">graph ...</div>
+      <div id="modelPill" class="pill">model: ...</div>
       <div id="authStatus" class="pill auth idle">voice: idle</div>
+      <div id="sessionPill" class="pill idle" title="Server-side trusted voice session">session: checking...</div>
     </div>
   </header>
 
@@ -283,7 +412,9 @@ CAPTURE_PAGE = """<!doctype html>
     </div>
     <div class="btn-group">
       <button id="verifyBtn" class="secondary" disabled>&#x1F50D; Verify Voice</button>
+      <button id="forgetTrustBtn" class="secondary" style="flex:0 0 auto;min-height:auto;padding:10px 14px;font-size:12px;white-space:nowrap;">Forget trusted session</button>
     </div>
+    <div id="trustStatus" class="status" title="Trusted voice session (server-owned)">session: checking the server...</div>
   </section>
 
   <section class="capture-section">
@@ -302,6 +433,10 @@ CAPTURE_PAGE = """<!doctype html>
     </details>
     <details style="margin-bottom:8px;">
       <summary style="cursor:pointer;color:#64748b;font-size:12px;font-weight:600;">&#x1F50D; Debug Log</summary>
+      <div style="margin-top:6px;font-size:11px;color:#64748b;">Refresh failures &amp; retries</div>
+      <div id="statusLog" style="max-height:120px;overflow-y:auto;background:#071019;border:1px solid #253140;border-radius:6px;padding:8px;margin-top:4px;font-size:11px;font-family:monospace;line-height:1.5;">
+        <div class="sophia-log-info">No refresh failures yet.</div>
+      </div>
       <div id="eventLog" style="max-height:200px;overflow-y:auto;background:#071019;border:1px solid #1e293b;border-radius:6px;padding:8px;margin-top:6px;font-size:11px;font-family:monospace;line-height:1.6;">
         <div style="color:#64748b;">No events yet.</div>
       </div>
@@ -370,8 +505,10 @@ CAPTURE_PAGE = """<!doctype html>
     </div>
     <div class="btn-group" style="margin-top:10px;">
       <button id="processMeetingBtn" class="warning" disabled>&#x2699; Process Meeting</button>
+      <button id="cancelMeetingBtn" class="danger" hidden>Cancel Meeting</button>
     </div>
     <div class="meter"><div id="meetingProgress"></div></div>
+    <div id="meetingQueue" class="status" title="Bounded meeting worker queue (server admission control)">queue: checking...</div>
     <div id="meetingStatus" class="status">Upload an audio file to process.</div>
   </section>
   <section id="meetingResults" style="display:none;">
@@ -459,8 +596,22 @@ CAPTURE_PAGE = """<!doctype html>
   </section>
   </div>
 </main>
+<script src="/static/sophia-status.js"></script>
+<script src="/static/sophia-trust.js"></script>
 <script>
 (() => {
+  // Shared status layer (also used by the new console): one visible state pill,
+  // one failure log, one backoff schedule, one refreshTopStatus() loop.
+  // Without it every refresh below would have to swallow its own errors again.
+  const StatusApi = window.SophiaStatus;
+  // Server-owned trusted voice sessions (P0.1): the same shared module the
+  // console uses, so the trust rules cannot drift between the two pages.
+  const TrustApi = window.SophiaTrust;
+  if (!StatusApi) {
+    document.getElementById('statusPill').textContent = 'state: degraded — /static/sophia-status.js failed to load';
+    document.getElementById('statusLog').innerHTML = '<div class="sophia-log-error">shared status module missing; refresh failures cannot be surfaced</div>';
+    throw new Error('SophiaStatus is unavailable');
+  }
   const startBtn = document.getElementById('startBtn');
   const stopBtn = document.getElementById('stopBtn');
   const saveBtn = document.getElementById('saveBtn');
@@ -494,6 +645,7 @@ CAPTURE_PAGE = """<!doctype html>
   const meetingMode = document.getElementById('meetingMode');
   const meetingFile = document.getElementById('meetingFile');
   const processMeetingBtn = document.getElementById('processMeetingBtn');
+  const cancelMeetingBtn = document.getElementById('cancelMeetingBtn');
   const meetingStatus = document.getElementById('meetingStatus');
   const meetingProgress = document.getElementById('meetingProgress');
   const meetingResults = document.getElementById('meetingResults');
@@ -523,6 +675,121 @@ CAPTURE_PAGE = """<!doctype html>
   const autoDispatchToggle = document.getElementById('autoDispatchToggle');
   const autoDispatchPill = document.getElementById('autoDispatchPill');
   const saveDispatchConfigBtn = document.getElementById('saveDispatchConfigBtn');
+  const statusPill = document.getElementById('statusPill');
+  const netPill = document.getElementById('netPill');
+  const modelPill = document.getElementById('modelPill');
+  const llmStatus = document.getElementById('llmStatus');
+  const sessionPill = document.getElementById('sessionPill');
+  const trustStatus = document.getElementById('trustStatus');
+  const forgetTrustBtn = document.getElementById('forgetTrustBtn');
+  const meetingQueue = document.getElementById('meetingQueue');
+
+  // ONE status hub for the page. Every refresh below reports through it:
+  //   hub.fetchJSON(path, { scope })  - records its own HTTP/network failure
+  //   hub.report(name, health, why)   - degraded / processing / auth needed
+  //   hub.retry(name, fn)              - one shared exponential backoff
+  //   hub.start(REFRESH_MS)            - the single refreshTopStatus() loop
+  const REFRESH_MS = 15000;
+  const hub = StatusApi.createStatusHub({
+    pill: statusPill,
+    log: document.getElementById('statusLog'),
+    pillPrefix: 'state: ',
+    intervalMs: REFRESH_MS,
+    onState: (state, detail) => {
+      // The top bar net pill mirrors the shared state instead of showing a
+      // permanent "net: ..." placeholder.
+      netPill.className = 'pill ' + (state === 'offline' ? 'bad' : (state === 'connected' ? 'ok' : 'warn'));
+      netPill.textContent = 'net: ' + (state === 'offline' ? 'offline' : 'online')
+        + (state !== 'connected' && detail ? ' — ' + detail : '');
+    },
+  });
+
+  function panelVisible(panel) { return panel && !panel.hidden; }
+
+  // ---------- trusted voice session (server-owned, P0.1) ----------
+  // The server decides; this client mirrors and renders. Same shared module the
+  // console loads, so the rules cannot drift. Two properties matter here:
+  //   - the server is asked FIRST (on load and by the shared loop below); the
+  //     localStorage mirror is read only when /session/status cannot answer, so
+  //     a cache entry can never grant trust the server withheld.
+  //   - no polling or backoff of its own: 'trust' joins the one
+  //     refreshTopStatus() loop, and the module's own timer only repaints the
+  //     countdown (it never fetches).
+  // speaker/session come from this page's inputs, so /session/status asks about
+  // the same identity the last /auth/verify wrote; device_id is the same
+  // `sophia_device_id` getDeviceId() already uses for captures.
+  const trust = TrustApi
+    ? TrustApi.createTrustedSession({
+        hub,
+        userId: () => userId.value || 'scott',
+        sessionId: () => sessionId.value || 'mobile',
+      })
+    : null;
+  if (!trust) {
+    sessionPill.className = 'pill warn';
+    sessionPill.textContent = 'session: unknown';
+    trustStatus.textContent = 'Trusted-session module missing — trust cannot be shown.';
+  }
+
+  function trustLabel(s) {
+    return s.trusted
+      ? 'trusted ' + TrustApi.formatRemaining(s.expiresInMs) + (s.source === 'cache' ? ' (cached)' : '')
+      : 'not trusted — ' + s.reason;
+  }
+
+  function trustStatusText(s) {
+    const bits = [];
+    // The countdown is already in the label, so the detail carries the why/ttl.
+    if (s.trusted) bits.push('the server trusts this device · ttl ' + TrustApi.formatRemaining(s.ttlMs));
+    else bits.push(s.reasonText + ' (' + s.reason + ')');
+    // A cache read and a still-owed clear are states the user must be told
+    // about; otherwise "forgotten" would look like it worked while it did not.
+    if (s.source === 'cache') bits.push('server unreachable, showing the local cache');
+    if (s.pendingClear) bits.push('server clear still pending');
+    bits.push('device ' + s.deviceId);
+    return bits.join(' · ');
+  }
+
+  // Repaint only: the 1s countdown must not fetch, and it must not overwrite
+  // the verify/capture status lines that share this area.
+  function renderTrust(s) {
+    const view = s || (trust ? trust.status() : null);
+    if (!view) return;
+    sessionPill.className = 'pill ' + (view.trusted ? (view.source === 'cache' ? 'warn' : 'ok') : 'warn');
+    sessionPill.textContent = 'session: ' + trustLabel(view);
+    sessionPill.setAttribute('title', trustStatusText(view));
+    trustStatus.textContent = 'session: ' + trustLabel(view) + ' — ' + trustStatusText(view);
+    trustStatus.setAttribute('data-trusted', view.trusted ? 'true' : 'false');
+    trustStatus.setAttribute('data-trust-reason', view.reason);
+    trustStatus.setAttribute('data-trust-source', view.source);
+  }
+
+  if (trust) {
+    // Registered, not hand-scheduled: the ONE loop refreshes trusted state too.
+    hub.register('trust', () => trust.refresh());
+    trust.onChange(renderTrust);
+  }
+  forgetTrustBtn.onclick = async () => {
+    if (!trust) return;
+    forgetTrustBtn.disabled = true;
+    trustStatus.textContent = 'session: forgetting…';
+    try {
+      await trust.forget();
+    } finally {
+      forgetTrustBtn.disabled = false;
+      renderTrust(trust.status());
+    }
+  };
+  // Changing the speaker or session changes the identity trust is keyed by, so
+  // the server is re-read rather than showing the previous answer for a new key.
+  // (refreshNow already records its own failure in the hub, hence the guard.)
+  [userId, sessionId].forEach((input) => {
+    input.addEventListener('change', () => {
+      if (!trust) return;
+      renderTrust(trust.status());
+      hub.refreshNow('trust').catch(() => {});
+    });
+  });
 
   let lastScore = null, lastAccepted = null;
 
@@ -531,6 +798,11 @@ CAPTURE_PAGE = """<!doctype html>
   let wavBuffers = [], wavSampleRate = 0, wavBlob = null;
   let cachedContext = null;
   let lastAuthResult = null, lastMeetingResult = null;
+  let meetingTaskWatching = null;
+  // Bounded-queue facts the meeting view renders (P1.2), plus the submit/cancel
+  // in-flight flags. Same shape as the console's `state.meeting*` fields.
+  let meetingQueueSaturated = false, meetingQueueSnapshot = null;
+  let meetingSubmitting = false, meetingCancelling = false;
 
   function updateDispatchActions() {
     dispatchAuthBtn.disabled = !(lastAuthResult && lastAuthResult.accepted);
@@ -603,67 +875,175 @@ CAPTURE_PAGE = """<!doctype html>
     return base;
   }
 
-  async function refreshGraph() {
-    try {
-      const res = await fetch('/memory-graph/status');
-      const data = await res.json();
-      graph.textContent = data.has_password ? 'graph connected: ' + (data.database || 'default') : 'graph needs credentials';
-    } catch {
-      graph.textContent = 'graph unavailable';
+  // Refresher bodies throw on failure; the hub records the failure in the
+  // debug log and in the shared state pill, then clears it on the next success.
+  async function fetchGraphStatus() {
+    const data = await hub.fetchJSON('/memory-graph/status', { scope: 'graph' });
+    if (data.has_password) {
+      graph.textContent = 'graph connected: ' + (data.database || 'default');
+      hub.ok('graph');
+    } else {
+      graph.textContent = 'graph needs credentials';
+      hub.report('graph', 'warn', 'graph needs credentials');
     }
   }
+  hub.register('graph', fetchGraphStatus);
 
-  async function refreshEventLog() {
-    try {
-      const res = await fetch('/events?limit=50');
-      const data = await res.json();
-      const evts = (data.events || []).slice(-50);
-      const el = document.getElementById('eventLog');
-      if (!evts.length) {
-        el.innerHTML = '<div style="color:#64748b;">No events yet.</div>';
-        return;
-      }
-      el.innerHTML = evts.map(e => {
-        const p = e.payload || {};
-        const text = p.text || p.transcript || '';
-        const score = p.score !== undefined ? ' score=' + p.score.toFixed(3) : '';
-        const accepted = p.accepted !== undefined ? (p.accepted ? '✓' : '✗') : '';
-        const match = p.match_source ? ' match=' + p.match_source : '';
-        const fallback = p.fallback_reason ? ' fallback=' + p.fallback_reason : '';
-        const info = text ? ' <span style="color:#94a3b8;">' + text.slice(0, 60) + '</span>' : '';
-        return '<div style="color:#7dd3fc;">' + e.type + '</div><div style="color:#64748b;margin-left:12px;">' + score + accepted + match + fallback + info + '</div>';
-      }).join('');
-    } catch {}
+  async function fetchEventLog() {
+    const data = await hub.fetchJSON('/events?limit=50', { scope: 'events' });
+    const evts = (data.events || []).slice(-50);
+    const el = document.getElementById('eventLog');
+    if (!evts.length) {
+      el.innerHTML = '<div style="color:#64748b;">No events yet.</div>';
+      return;
+    }
+    el.innerHTML = evts.map(e => {
+      const p = e.payload || {};
+      const text = p.text || p.transcript || '';
+      const score = p.score !== undefined ? ' score=' + p.score.toFixed(3) : '';
+      const accepted = p.accepted !== undefined ? (p.accepted ? '✓' : '✗') : '';
+      const match = p.match_source ? ' match=' + p.match_source : '';
+      const fallback = p.fallback_reason ? ' fallback=' + p.fallback_reason : '';
+      const info = text ? ' <span style="color:#94a3b8;">' + text.slice(0, 60) + '</span>' : '';
+      return '<div style="color:#7dd3fc;">' + e.type + '</div><div style="color:#64748b;margin-left:12px;">' + score + accepted + match + fallback + info + '</div>';
+    }).join('');
   }
+  const refreshEventLog = () => hub.refreshNow('events');
   document.getElementById('refreshEventsBtn').onclick = refreshEventLog;
+  hub.register('events', fetchEventLog);
 
-  async function refreshStatus() {
-    try {
-      const r = await fetch('/status');
-      const d = await r.json();
-      const llm = d.llm || {};
-      const prov = llm.intent_provider || llm.provider || 'unknown';
-      const enabled = llm.intent_draft_enabled ? '&#x2705;' : '&#x274C;';
-      document.getElementById('llmStatus').innerHTML = 'LLM: <span style="color:#7dd3fc;">' + prov + '</span>'
-        + ' <span style="color:#64748b;">model=' + (llm.intent_model || llm.model) + '</span>'
-        + ' <span>' + enabled + '</span>';
-    } catch {}
+  // P1.2 bounded meeting queue. Depth + limits come from the /status answer the
+  // refresher below already fetches, so saturation is visible *before* an upload
+  // instead of only as a 429 afterwards (one request, not a second poll).
+  function meetingQueueDepthText(snap) {
+    if (!snap || (snap.max_concurrency == null && snap.max_queue == null)) return '';
+    const running = Number(snap.in_flight || 0);
+    const queued = Number(snap.queued || 0);
+    const width = snap.max_concurrency == null ? '?' : snap.max_concurrency;
+    const depth = snap.max_queue == null ? '?' : snap.max_queue;
+    return running + '/' + width + ' running · ' + queued + '/' + depth + ' queued';
   }
+
+  function renderMeetingQueue(snap, fromStatus) {
+    if (!meetingQueue) return;
+    const depth = meetingQueueDepthText(snap);
+    if (!depth) {
+      // A /status answer always carries meeting_queue, so nothing there means
+      // this server does not report depth. A 429 body may simply not carry it,
+      // and must not erase a depth line that is still true.
+      if (fromStatus) meetingQueue.textContent = 'queue: not reported by this server';
+      syncMeetingSubmitAffordance();
+      return;
+    }
+    // A 429 body says so with `error`, a /status snapshot with saturated/accepting.
+    const full = snap.saturated === true || snap.accepting === false || snap.error === 'meeting_queue_full';
+    const used = Number(snap.in_flight || 0) + Number(snap.queued || 0);
+    const capacity = snap.capacity == null
+      ? Number(snap.max_concurrency || 0) + Number(snap.max_queue || 0)
+      : Number(snap.capacity);
+    meetingQueue.textContent = 'queue: ' + used + '/' + capacity + ' in use · ' + depth
+      + (full
+        ? ' — full, new uploads are refused; retry in ' + (snap.retry_after_seconds == null ? '?' : snap.retry_after_seconds) + 's'
+        : ' — accepting');
+    meetingQueue.style.color = full ? '#fbbf24' : '';
+    meetingQueue.setAttribute('data-queue-saturated', full ? 'true' : 'false');
+    // The configured limits, machine-readable: same numbers the line shows, so a
+    // test can pin them and the submit affordance below cannot disagree with it.
+    meetingQueue.setAttribute('data-queue-limits',
+      (snap.max_concurrency == null ? '?' : snap.max_concurrency) + '+' + (snap.max_queue == null ? '?' : snap.max_queue));
+    meetingQueueSnapshot = {
+      in_flight: Number(snap.in_flight || 0),
+      queued: Number(snap.queued || 0),
+      max_concurrency: snap.max_concurrency == null ? null : Number(snap.max_concurrency),
+      max_queue: snap.max_queue == null ? null : Number(snap.max_queue),
+      retry_after_seconds: snap.retry_after_seconds == null ? null : Number(snap.retry_after_seconds),
+    };
+    meetingQueueSaturated = full;
+    syncMeetingSubmitAffordance();
+  }
+
+  // Saturation is visible *before* submitting, not only after a 429: the line
+  // above states the depth and the limits, and this stamps the same state onto the
+  // submit control so the user sees it where the decision is made. Deliberately
+  // not a disable — the depth is a snapshot from the shared /status read, so a
+  // slot may be free by the time the button is pressed, and the server's 429 stays
+  // the authority rather than a possibly-stale pill.
+  function syncMeetingSubmitAffordance() {
+    const hasFile = !!(meetingFile.files && meetingFile.files[0]);
+    processMeetingBtn.disabled = meetingSubmitting || !hasFile;
+    if (!meetingQueueSaturated) {
+      processMeetingBtn.title = '';
+      processMeetingBtn.removeAttribute('data-queue-saturated');
+      return;
+    }
+    const snap = meetingQueueSnapshot || {};
+    const retry = snap.retry_after_seconds == null ? 'a short while' : (snap.retry_after_seconds + 's');
+    processMeetingBtn.title = 'Meeting queue is full (' + (snap.in_flight || 0) + '/' + (snap.max_concurrency == null ? '?' : snap.max_concurrency)
+      + ' running, ' + (snap.queued || 0) + '/' + (snap.max_queue == null ? '?' : snap.max_queue)
+      + ' queued) — the server would refuse this upload for about ' + retry + '.';
+    processMeetingBtn.setAttribute('data-queue-saturated', 'true');
+  }
+
+  // 429 on /meeting/process is admission control, not a broken upload: the
+  // bounded queue shed the request before anything was staged. It shares the
+  // rate limiter's envelope, so one affordance covers both — an honest
+  // "server busy — retry in Ns" instead of a generic error string.
+  function meetingBusySeconds(body, res) {
+    const header = res && res.headers && res.headers.get ? res.headers.get('Retry-After') : null;
+    const secs = parseInt((body && body.retry_after_seconds) || header || '0', 10);
+    return isFinite(secs) && secs > 0 ? secs : 0;
+  }
+
+  function meetingBusyNotice(body, res) {
+    const secs = meetingBusySeconds(body, res);
+    const why = (body && body.error === 'meeting_queue_full')
+      ? 'the meeting worker queue is full'
+      : 'the server is shedding load';
+    const depth = meetingQueueDepthText(body);
+    return 'server busy — retry in ' + (secs > 0 ? secs + 's' : 'a moment')
+      + ' (' + why + (depth ? ', ' + depth : '') + '). Nothing was uploaded — press Process Meeting again.';
+  }
+
+  async function fetchStatus() {
+    const d = await hub.fetchJSON('/status', { scope: 'status' });
+    const llm = d.llm || {};
+    const prov = llm.intent_provider || llm.provider || 'unknown';
+    const enabled = llm.intent_draft_enabled ? '&#x2705;' : '&#x274C;';
+    llmStatus.innerHTML = 'LLM: <span style="color:#7dd3fc;">' + prov + '</span>'
+      + ' <span style="color:#64748b;">model=' + (llm.intent_model || llm.model) + '</span>'
+      + ' <span>' + enabled + '</span>';
+    // Honest model pill: "mock" is not a connected model (parity with the console).
+    modelPill.className = 'pill ' + (llm.assistant_configured ? 'ok' : 'warn');
+    modelPill.textContent = llm.assistant_configured
+      ? 'model: ' + (llm.assistant_model || prov)
+      : 'model: mock (no LLM configured)';
+    renderMeetingQueue(d.meeting_queue, true);
+  }
+  const refreshStatus = () => hub.refreshNow('status');
   document.getElementById('refreshStatusBtn').onclick = refreshStatus;
+  hub.register('status', fetchStatus);
+  // One extra /status read when the depth could have just changed (a panel that
+  // just opened, a meeting that just freed its slot) instead of a second poll
+  // loop. refreshNow records its own failure in the hub, hence the guard.
+  const refreshQueueDepth = () => refreshStatus().catch(() => {});
 
   async function testLlm() {
     const btn = document.getElementById('testLlmBtn');
     const result = document.getElementById('llmTestResult');
     btn.disabled = true;
     result.textContent = 'testing...';
+    hub.busy('llm', 'testing provider');
     try {
       const r = await fetch('/llm/test', { method: 'POST' });
       const d = await r.json();
       result.innerHTML = d.ok
         ? '<span style="color:#34d399;">&#x2705; ' + d.provider + ' ok</span>'
         : '<span style="color:#fb7185;">&#x274C; ' + (d.error || 'failed') + '</span>';
+      if (d.ok) hub.ok('llm');
+      else hub.report('llm', 'warn', 'LLM provider unhealthy: ' + (d.error || 'failed'));
     } catch (err) {
       result.innerHTML = '<span style="color:#fb7185;">&#x274C; ' + err.message + '</span>';
+      hub.fail('llm', '/llm/test: ' + err.message);
     } finally {
       btn.disabled = false;
     }
@@ -745,8 +1125,7 @@ CAPTURE_PAGE = """<!doctype html>
     // If we have a correlation_id, fetch the real trace
     if (ack && ack.correlation_id && ack.sent) {
       try {
-        const traceRes = await fetch('/dispatch/trace/' + ack.correlation_id);
-        const trace = await traceRes.json();
+        const trace = await hub.fetchJSON('/dispatch/trace/' + ack.correlation_id, { scope: 'trace' });
         if (trace.events && trace.events.length > 0) {
           const traceLines = ['<div style="margin-top:6px;color:#94a3b8;">--- Trace Events ---</div>'];
           traceLines.push('<div>3) Trace state: ' + (trace.current_state || 'unknown') + '</div>');
@@ -759,7 +1138,8 @@ CAPTURE_PAGE = """<!doctype html>
           executionTrace.innerHTML += '<div style="color:#f87171;">   Trace error: ' + trace.error + '</div>';
         }
       } catch (e) {
-        // Silently ignore trace fetch errors
+        // Recorded by the hub (state pill + debug log) and echoed here.
+        executionTrace.innerHTML += '<div style="color:#f87171;">   Trace unavailable: ' + e.message + '</div>';
       }
     }
   }
@@ -771,13 +1151,26 @@ CAPTURE_PAGE = """<!doctype html>
     form.append('audio', audioSrc, audioSrc.name || 'capture.webm');
     form.append('user_id', userId.value || 'default');
     form.append('session_id', sessionId.value || 'mobile');
+    // The device identity binds the server's trusted row to THIS browser, so
+    // /session/status can be asked about the same key later. Without it the
+    // server keys the row with an empty device_id and every read says
+    // `not_found` for a device it actually trusts.
+    if (trust) {
+      form.append('device_id', trust.identity().device_id);
+      form.append('device_fingerprint', trust.identity().device_fingerprint);
+    }
     verifyBtn.disabled = true;
     saveStatus.textContent = mode === 'auto' ? 'Auto-verifying voice...' : 'Verifying voice...';
     setAuthPill('enrolling', 'checking...');
+    hub.busy('voice', 'verifying voice clip');
     try {
       const res = await fetch('/auth/verify', { method: 'POST', body: form });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Verify failed');
+      if (!res.ok) {
+        const err = new Error(data.detail || 'Verify failed');
+        err.status = res.status;
+        throw err;
+      }
 
       lastScore = data.score;
       lastAccepted = data.accepted;
@@ -804,6 +1197,16 @@ CAPTURE_PAGE = """<!doctype html>
         ? 'Voice verified ✓ score=' + data.score.toFixed(4) + matchedDevice + fallbackMsg
         : 'Voice rejected ✗ score=' + data.score.toFixed(4) + fallbackMsg + ' — admin can append this reviewed clip below';
       saveStatus.textContent = msg;
+      // A rejected clip is a real degraded state, not a silent no-op.
+      if (data.accepted) hub.ok('voice');
+      else hub.report('voice', 'warn', 'voice rejected at score ' + data.score.toFixed(3));
+
+      // Every verify refreshes the trusted session on both sides: the answer's
+      // trusted_session block is the server's own record (so the mirror is right
+      // even if the read-back below cannot land), then /session/status confirms
+      // it. A rejection is a loss of trust, not a no-op — applyVerifyResult
+      // turns trusted:false into reason `rejected`.
+      if (trust) { trust.applyVerifyResult(data.trusted_session); renderTrust(await trust.refresh()); }
 
       if (data.accepted && autoDispatchToggle.checked) {
         saveStatus.textContent = msg + ' — dispatching to AssistX...';
@@ -816,6 +1219,9 @@ CAPTURE_PAGE = """<!doctype html>
     } catch (err) {
       setAuthPill('fail', 'error');
       saveStatus.textContent = 'Verify error: ' + err.message;
+      // 401/403 means the server wants an identity we do not have.
+      if (err && (err.status === 401 || err.status === 403)) hub.authNeeded('voice', err.message);
+      else hub.fail('voice', '/auth/verify: ' + err.message);
     } finally {
       verifyBtn.disabled = !(blob || selectedFile);
     }
@@ -1000,14 +1406,20 @@ CAPTURE_PAGE = """<!doctype html>
     if (context.location_lng != null) form.append('location_lng', String(context.location_lng));
     if (context.location_accuracy_m != null) form.append('location_accuracy_m', String(context.location_accuracy_m));
     saveStatus.textContent = 'Saving...';
+    hub.busy('capture', 'saving capture');
     const res = await fetch('/capture', { method: 'POST', body: form });
     const data = await res.json();
     latest.textContent = JSON.stringify(data, null, 2);
-    if (!res.ok) throw new Error(data.detail || 'Capture failed');
+    if (!res.ok) {
+      const err = new Error(data.detail || 'Capture failed');
+      err.status = res.status;
+      throw err;
+    }
     const count = parseInt(localStorage.getItem('sophia_capture_count') || '0') + 1;
     localStorage.setItem('sophia_capture_count', String(count));
     captureCount.textContent = count + ' capture' + (count !== 1 ? 's' : '') + ' saved';
     saveStatus.textContent = data.graph_saved ? 'Saved to sidecar and Neo4j.' : 'Saved locally; graph not written.';
+    hub.ok('capture');
   }
 
   async function appendVoiceprint() {
@@ -1028,22 +1440,38 @@ CAPTURE_PAGE = """<!doctype html>
     form.append('device_fingerprint', context.device_fingerprint || '');
     form.append('client_context', JSON.stringify(context));
     voiceprintStatus.textContent = 'Appending voiceprint sample...';
+    hub.busy('voiceprint', 'appending owner clip');
     const res = await fetch('/voiceprints/owner-override-enroll', { method: 'POST', body: form });
     const data = await res.json();
     latest.textContent = JSON.stringify(data, null, 2);
-    if (!res.ok) throw new Error(data.detail || 'Voiceprint append failed');
+    if (!res.ok) {
+      const err = new Error(data.detail || 'Voiceprint append failed');
+      err.status = res.status;
+      throw err;
+    }
+    hub.ok('voiceprint');
     voiceprintStatus.textContent = 'Owner voiceprint updated. Re-checking this clip...';
     loadSpeakers();
     await verifyVoice('auto');
     voiceprintStatus.textContent = 'Owner voiceprint updated. Use a separate held-out clip for final confidence.';
   }
 
+  // Button handlers keep their inline label, and every failure is also recorded
+  // in the shared state + debug log instead of only a local status line.
   startBtn.onclick = () => start().catch(err => {
-    enableFallback('Microphone unavailable here: ' + (err && err.message ? err.message : 'browser blocked live capture'));
+    const why = err && err.message ? err.message : 'browser blocked live capture';
+    enableFallback('Microphone unavailable here: ' + why);
+    hub.report('microphone', 'warn', why);
   });
   stopBtn.onclick = stop;
-  saveBtn.onclick = () => save().catch(err => { saveStatus.textContent = err.message; });
-  voiceprintBtn.onclick = () => appendVoiceprint().catch(err => { voiceprintStatus.textContent = err.message; });
+  saveBtn.onclick = () => save().catch(err => {
+    saveStatus.textContent = 'Save error: ' + err.message;
+    hub.fail('capture', '/capture: ' + err.message);
+  });
+  voiceprintBtn.onclick = () => appendVoiceprint().catch(err => {
+    voiceprintStatus.textContent = err.message;
+    hub.fail('voiceprint', '/voiceprints/owner-override-enroll: ' + err.message);
+  });
   verifyBtn.onclick = () => verifyVoice('manual');
   transcriptEl.oninput = updateActionButtons;
   audioFile.onchange = () => {
@@ -1104,6 +1532,11 @@ CAPTURE_PAGE = """<!doctype html>
     }
     if (mode === 'meeting') {
       loadMeetingHistory();
+      // Re-attach to a task started before a refresh or a server restart.
+      resumeMeetingTask();
+      // Show the current queue depth straight away rather than whatever the last
+      // poll happened to leave on the line.
+      refreshQueueDepth();
     } else if (mode === 'dispatch') {
       refreshDispatchStatus();
     }
@@ -1114,17 +1547,322 @@ CAPTURE_PAGE = """<!doctype html>
   window.addEventListener('hashchange', () => switchMode(location.hash.slice(1), { persist: false }));
 
   meetingFile.onchange = () => {
-    processMeetingBtn.disabled = !(meetingFile.files && meetingFile.files[0]);
     meetingStatus.textContent = meetingFile.files && meetingFile.files[0]
       ? 'Ready to process: ' + meetingFile.files[0].name
       : 'Upload an audio file to process.';
     meetingResults.style.display = 'none';
+    syncMeetingSubmitAffordance();
   };
+
+  function meetingDoneLine(data) {
+    return 'Done. ' + (data.segments || []).length + ' segments, ' + data.num_speakers + ' speaker(s).';
+  }
+
+  function renderMeetingResult(data) {
+    meetingProgress.style.width = '100%';
+    lastMeetingResult = data;
+    updateDispatchActions();
+    const graphBadge = data.graph_saved ? '&#x1F5C4; graph saved' : (data.graph_error ? '&#x26A0; graph error' : '');
+    meetingStatus.textContent = meetingDoneLine(data);
+    meetingMeta.innerHTML = '<span>' + data.duration_s + 's audio</span><span>' + data.num_speakers + ' speaker(s)</span><span>' + (data.segments || []).length + ' segments</span>' + (graphBadge ? '<span>' + graphBadge + '</span>' : '');
+    renderTimeline(data);
+    meetingResults.style.display = '';
+  }
+
+  function renderLiveSegments(segments) {
+    meetingResults.style.display = '';
+    meetingMeta.innerHTML = '<span>live</span><span>' + segments.length + ' segment(s) so far</span>';
+    meetingTranscript.innerHTML = segments.map(s =>
+      '<div class="meeting-segment"><div class="speaker-label">' + (s.speaker_label || 'Speaker ?')
+      + ' <span class="seg-time">' + (s.start || 0).toFixed(1) + 's - ' + (s.end || 0).toFixed(1) + 's</span></div><div>'
+      + (s.transcript || (s.status === 'skipped' ? '(too short)' : '(pending)')) + '</div></div>'
+    ).join('');
+  }
+
+  // Streams one meeting task over the per-task websocket. Falls back to
+  // 1.5s polling of /meeting/status/{task_id} if the socket cannot be
+  // established (proxies that drop upgrades, etc). Resolves with the task
+  // record; throws on task error.
+  // The task id is remembered so a refresh (or a reconnect to a restarted server)
+  // re-attaches to the same durable task instead of stranding it as "Processing".
+  const MEETING_TASK_KEY = 'sophia_meeting_task_id';
+  const meetingTaskActive = (s) => s === 'queued' || s === 'processing';
+  function storedMeetingTask() {
+    try { return localStorage.getItem(MEETING_TASK_KEY) || ''; } catch (e) { return ''; }
+  }
+  function rememberMeetingTask(id) {
+    try { localStorage.setItem(MEETING_TASK_KEY, id); } catch (e) {}
+  }
+  function forgetMeetingTask() {
+    try { localStorage.removeItem(MEETING_TASK_KEY); } catch (e) {}
+  }
+  function watchMeetingTask(taskId) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const live = [];
+      let ws = null;
+      let pollTimer = null;
+      const finish = (rec) => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer) clearTimeout(pollTimer);
+        if (ws) { try { ws.close(); } catch (e) {} }
+        if (rec && rec.status === 'completed' && rec.result) { resolve(rec); }
+        // Every other settled status (error, failed, interrupted) is terminal.
+        // A cancelled task is terminal too, but it is not a failure — the flag
+        // rides along so the caller can say "cancelled", not "Error".
+        else if (rec && rec.status && !meetingTaskActive(rec.status)) {
+          const err = new Error(rec.error || ('Meeting ' + rec.status));
+          err.cancelled = rec.cancel_requested === true || rec.step === 'cancelled';
+          reject(err);
+        }
+        else { reject(new Error('watch ended before task finished')); }
+      };
+      const startPolling = () => {
+        if (settled || pollTimer) return;
+        hub.report('meeting', 'warn', 'live stream unavailable; polling task status');
+        const tick = async () => {
+          if (settled) return;
+          try {
+            const t = await hub.fetchJSON('/meeting/status/' + taskId, { scope: 'meeting' });
+            if (!t.status || !meetingTaskActive(t.status)) { finish(t); return; }
+            // The poll is one of the cancel's settling paths, so it carries the same
+            // "a cancel is in flight" guard the websocket frames do.
+            if (t.cancel_requested && !meetingCancelling) {
+              meetingCancelling = true;
+              meetingStatus.textContent = 'Cancelling - stops at the next checkpoint.';
+            }
+            if (!meetingCancelling) {
+              meetingProgress.style.width = Math.max(5, t.progress_pct || 0) + '%';
+              meetingStatus.textContent = t.step || 'Processing...';
+            }
+          } catch (e) {
+            if (settled) return;
+            hub.report('meeting', 'error', '/meeting/status/' + taskId + ': ' + e.message);
+            settled = true;
+            reject(e);
+            return;
+          }
+          pollTimer = setTimeout(tick, 1500);
+        };
+        pollTimer = setTimeout(tick, 1500);
+      };
+      try {
+        ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/meeting/ws/' + taskId);
+      } catch (e) { startPolling(); return; }
+      ws.onmessage = (evt) => {
+        let msg;
+        try { msg = JSON.parse(evt.data); } catch (e) { return; }
+        const p = msg.payload || {};
+        if (msg.type === 'ping') return;
+        if (msg.type === 'meeting_segment') {
+          live.push(p);
+          meetingStatus.textContent = 'transcribing segment ' + p.index + '/' + p.total;
+          renderLiveSegments(live);
+          return;
+        }
+        if (msg.type === 'meeting_speakers') {
+          meetingStatus.textContent = p.num_speakers + ' speaker(s) detected';
+          return;
+        }
+        if (msg.type !== 'meeting_progress') return;
+        // A cancel already in flight is visible on the button; the frame must not
+        // overwrite it with the step the task was on when the cancel was asked for.
+        if (!p.cancelled && !meetingCancelling) {
+          meetingProgress.style.width = Math.max(5, p.pct || 0) + '%';
+          meetingStatus.textContent = p.step === 'transcribing' && p.total
+            ? 'transcribing segment ' + p.segment + '/' + p.total
+            : (p.step || 'Processing...');
+        }
+        // `cancelled` is a third terminal step (the task did not fail; the user
+        // stopped it) and closes the stream exactly like done/error do.
+        if (p.step === 'done' || p.step === 'error' || p.cancelled || (p.status && !meetingTaskActive(p.status))) {
+          hub.fetchJSON('/meeting/status/' + taskId, { scope: 'meeting' }).then(finish).catch(() => startPolling());
+        }
+      };
+      ws.onerror = () => { if (!settled) { hub.note('warn', 'meeting', 'websocket error; falling back to status polling'); startPolling(); } };
+      ws.onclose = () => { if (!settled) { hub.note('warn', 'meeting', 'websocket closed before the task finished; falling back to status polling'); startPolling(); } };
+    });
+  }
+
+  // A cancel is not a failure: the meeting stopped because the user asked it to, and
+  // "Error:" would blame the server for a deliberate act. The task is forgotten
+  // either way — it will never progress again.
+  function showMeetingCancelled(msg) {
+    forgetMeetingTask();
+    meetingStatus.textContent = 'Cancelled. ' + (msg || 'The meeting stopped and its staged upload was discarded.');
+    meetingProgress.style.width = '0%';
+    meetingCancelling = false;
+    renderMeetingCancel(null);
+    hub.report('meeting', 'warn', 'meeting cancelled');
+  }
+  // Cancel is offered only while a task this page is watching is still live, and
+  // is disabled while the request is in flight so a double click cannot fire two.
+  function renderMeetingCancel(record) {
+    if (!cancelMeetingBtn) return;
+    const taskId = meetingTaskWatching;
+    const live = !!taskId && !!record
+      && record.task_id === taskId
+      && meetingTaskActive(record.status)
+      && record.cancel_requested !== true;
+    // One concept, so the flag and the disabled state cannot disagree: the control
+    // is an active offer only while the task is live *and* no cancel is in flight.
+    const offerable = live && !meetingCancelling;
+    cancelMeetingBtn.hidden = !taskId;
+    cancelMeetingBtn.disabled = !offerable;
+    cancelMeetingBtn.textContent = meetingCancelling ? 'Cancelling...' : 'Cancel Meeting';
+    cancelMeetingBtn.setAttribute('data-cancellable', offerable ? 'true' : 'false');
+  }
+  async function cancelMeetingTask() {
+    const taskId = meetingTaskWatching;
+    if (!taskId || meetingCancelling) return;
+    meetingCancelling = true;
+    renderMeetingCancel({ task_id: taskId, status: 'processing' });
+    meetingStatus.textContent = 'Cancelling...';
+    let res, body = {};
+    try {
+      res = await fetch('/meeting/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_id: taskId }),
+      });
+      body = await res.json().catch(() => ({}));
+    } catch (err) {
+      meetingCancelling = false;
+      meetingStatus.textContent = 'Could not reach the server to cancel: ' + (err.message || err);
+      hub.fail('meeting', '/meeting/cancel: ' + (err.message || err));
+      renderMeetingCancel({ task_id: taskId, status: 'processing' });
+      return;
+    }
+    if (res.status === 404) {
+      // Retention pruned it (or it never existed): nothing left to watch. The
+      // panel settles here rather than waiting for a terminal frame that will
+      // never come — the server deliberately holds the socket of an unknown id
+      // open, so the watch is abandoned and the next upload starts a new one.
+      forgetMeetingTask();
+      meetingCancelling = false;
+      meetingTaskWatching = null;
+      meetingProgress.style.width = '0%';
+      meetingStatus.textContent = 'That meeting is no longer on the server - nothing to cancel.';
+      renderMeetingCancel(null);
+      hub.report('meeting', 'warn', 'cancel target already gone');
+      return;
+    }
+    if (res.status === 409) {
+      // Already terminal: settle from the record the answer carries rather than
+      // waiting for a terminal frame that may already have been published.
+      meetingCancelling = false;
+      const rec = body.task;
+      meetingTaskWatching = null;
+      renderMeetingCancel(null);
+      if (rec && rec.status === 'completed' && rec.result) { renderMeetingResult(rec.result); }
+      else showMeetingCancelled(rec ? (rec.error || ('Meeting already ' + rec.status)) : 'Meeting already finished');
+      refreshQueueDepth();
+      return;
+    }
+    if (!res.ok) {
+      meetingCancelling = false;
+      meetingStatus.textContent = 'Cancel failed: ' + (body.detail || ('HTTP ' + res.status));
+      hub.fail('meeting', '/meeting/cancel: HTTP ' + res.status);
+      renderMeetingCancel({ task_id: taskId, status: 'processing' });
+      return;
+    }
+    // 200 (a queued meeting, already settled) or 202 (running, stops at its next
+    // checkpoint). Either way the watch stays the single owner of the outcome: the
+    // WS terminal frame - or the 1.5s status poll - settles the panel, which is
+    // also why the button stays disabled until then.
+    meetingStatus.textContent = body.settled
+      ? 'Cancelled. The queued meeting was dropped and its upload discarded.'
+      : 'Cancelling - the meeting stops at its next checkpoint (a stage already running finishes first).';
+    hub.report('meeting', 'busy', 'cancel requested');
+    refreshQueueDepth();
+  }
+  if (cancelMeetingBtn) cancelMeetingBtn.onclick = cancelMeetingTask;
+
+  // Single owner of a running task: used by a fresh upload and by refresh
+  // recovery so a task is never watched twice.
+  async function followMeetingTask(taskId) {
+    if (meetingTaskWatching === taskId) return;
+    meetingTaskWatching = taskId;
+    renderMeetingCancel({ task_id: taskId, status: 'processing' });
+    hub.busy('meeting', 'meeting task running');
+    try {
+      const rec = await watchMeetingTask(taskId);
+      renderMeetingResult(rec.result);
+      if (autoDispatchToggle.checked && rec.result.transcript) {
+        meetingStatus.textContent = 'Done. Dispatching to AssistX...';
+        const dispatchMeta = {
+          duration_s: rec.result.duration_s,
+          num_speakers: rec.result.num_speakers,
+          meeting_id: rec.result.meeting_id,
+          graph_saved: rec.result.graph_saved,
+        };
+        const dispatchResult = await autoDispatch('meeting_transcript', rec.result.transcript.slice(0, 500), dispatchMeta);
+        if (dispatchResult.sent) {
+          meetingMeta.innerHTML += '<span>&#x1F4E4; dispatched</span>';
+        }
+      }
+      meetingStatus.textContent = meetingDoneLine(rec.result);
+      hub.ok('meeting');
+    } catch (err) {
+      if (err && err.cancelled) showMeetingCancelled(err.message);
+      else {
+        forgetMeetingTask();
+        meetingStatus.textContent = 'Error: ' + err.message;
+        meetingProgress.style.width = '0%';
+        hub.fail('meeting', err.message);
+      }
+    } finally {
+      meetingTaskWatching = null;
+      meetingCancelling = false;
+      renderMeetingCancel(null);
+      syncMeetingSubmitAffordance();
+      // The slot this meeting held is back: re-read the depth so the queue line
+      // stops claiming the server is full.
+      refreshQueueDepth();
+    }
+  }
+
+  // Re-attaches to the last remembered task (browser refresh, or reconnecting to
+  // a server that restarted and reconciled the task). The re-attach fetch uses
+  // the shared backoff, and a failed re-attach is reported — previously it
+  // returned silently and left the panel stuck on "Loading history...".
+  async function resumeMeetingTask() {
+    const taskId = storedMeetingTask();
+    if (!taskId || meetingTaskWatching === taskId) return;
+    let t;
+    try {
+      t = await hub.retry(
+        'meeting resume',
+        () => hub.fetchJSON('/meeting/status/' + taskId, { scope: 'meeting' }),
+        { label: 're-attach meeting task ' + taskId.slice(0, 8), maxAttempts: 4 }
+      );
+    } catch (err) {
+      if (err && err.status === 404) { forgetMeetingTask(); return; }   // pruned by retention
+      if (err && err.status === 410) { forgetMeetingTask(); return; }   // expired task
+      meetingStatus.textContent = 'Could not re-attach to the previous meeting task: ' + err.message;
+      return;
+    }
+    if (!t || !t.status) { forgetMeetingTask(); return; }
+    if (meetingTaskActive(t.status)) {
+      meetingProgress.style.width = Math.max(5, t.progress_pct || 0) + '%';
+      meetingStatus.textContent = 'Reconnected to in-progress meeting...';
+      await followMeetingTask(taskId);
+      return;
+    }
+    forgetMeetingTask();
+    if (t.status === 'completed' && t.result) { renderMeetingResult(t.result); hub.ok('meeting'); return; }
+    // A task cancelled before this page reloaded is settled, not failed.
+    if (t.cancel_requested === true || t.step === 'cancelled') { showMeetingCancelled(t.error); return; }
+    meetingStatus.textContent = 'Error: ' + (t.error || ('meeting ' + t.status));
+    meetingProgress.style.width = '0%';
+    hub.fail('meeting', t.error || ('meeting ' + t.status));
+  }
 
   async function processMeeting() {
     const file = meetingFile.files && meetingFile.files[0];
     if (!file) return;
-    processMeetingBtn.disabled = true;
+    meetingSubmitting = true; syncMeetingSubmitAffordance();
     meetingProgress.style.width = '5%';
     meetingStatus.textContent = 'Uploading...';
     meetingResults.style.display = 'none';
@@ -1136,51 +1874,41 @@ CAPTURE_PAGE = """<!doctype html>
     try {
       const res = await fetch('/meeting/process', { method: 'POST', body: form });
       const init = await res.json();
-      if (!res.ok) throw new Error(init.detail || 'Upload failed');
-      const taskId = init.task_id;
-      meetingStatus.textContent = 'Processing...';
-      let done = false;
-      while (!done) {
-        await new Promise(r => setTimeout(r, 1500));
-        const sr = await fetch('/meeting/status/' + taskId);
-        const t = await sr.json();
-        if (!sr.ok) throw new Error(t.detail || 'Status check failed');
-        meetingProgress.style.width = Math.max(5, t.progress_pct || 0) + '%';
-        meetingStatus.textContent = t.step || 'Processing...';
-        if (t.status === 'completed' && t.result) {
-          done = true;
-          const data = t.result;
-          meetingProgress.style.width = '100%';
-          lastMeetingResult = data;
-          updateDispatchActions();
-          const graphBadge = data.graph_saved ? '&#x1F5C4; graph saved' : (data.graph_error ? '&#x26A0; graph error' : '');
-          meetingStatus.textContent = 'Done. ' + data.segments.length + ' segments, ' + data.num_speakers + ' speaker(s).';
-          meetingMeta.innerHTML = '<span>' + data.duration_s + 's audio</span><span>' + data.num_speakers + ' speaker(s)</span><span>' + data.segments.length + ' segments</span>' + (graphBadge ? '<span>' + graphBadge + '</span>' : '');
-          renderTimeline(data);
-          meetingResults.style.display = '';
-          if (autoDispatchToggle.checked && data.transcript) {
-            meetingStatus.textContent = 'Done. Dispatching to AssistX...';
-            const dispatchMeta = {
-              duration_s: data.duration_s,
-              num_speakers: data.num_speakers,
-              meeting_id: data.meeting_id,
-              graph_saved: data.graph_saved,
-            };
-            const dispatchResult = await autoDispatch('meeting_transcript', data.transcript.slice(0, 500), dispatchMeta);
-            if (dispatchResult.sent) {
-              meetingMeta.innerHTML += '<span>&#x1F4E4; dispatched</span>';
-            }
-          }
-          meetingStatus.textContent = 'Done. ' + data.segments.length + ' segments, ' + data.num_speakers + ' speaker(s).';
-        } else if (t.status === 'error') {
-          throw new Error(t.error || 'Processing failed');
-        }
+      if (res.status === 429) {
+        // Admission control, not a broken upload (P1.2): the bounded queue shed
+        // the request, so nothing was staged and no task row exists. The
+        // remembered task is deliberately left alone — a meeting this page is
+        // already watching must not be forgotten because *another* upload was
+        // refused — and the depth in the 429 body updates the queue line.
+        renderMeetingQueue(init);
+        meetingProgress.style.width = '0%';
+        meetingStatus.textContent = meetingBusyNotice(init, res);
+        hub.report('meeting', 'busy', meetingBusySeconds(init, res) > 0
+          ? 'server busy; retry in ' + meetingBusySeconds(init, res) + 's'
+          : 'server busy; retry shortly');
+        // Re-read /status so the queue line agrees with the server (the hub has
+        // already recorded its own failure if this cannot land).
+        refreshStatus().catch(() => {});
+        return;
       }
+      if (!res.ok) {
+        const err = new Error(init.detail || 'Upload failed');
+        err.status = res.status;
+        throw err;
+      }
+      forgetMeetingTask();
+      rememberMeetingTask(init.task_id);
+      meetingStatus.textContent = 'Processing...';
+      hub.busy('meeting', 'meeting uploaded; processing');
+      await followMeetingTask(init.task_id);
     } catch (err) {
+      forgetMeetingTask();
       meetingStatus.textContent = 'Error: ' + err.message;
       meetingProgress.style.width = '0%';
+      hub.fail('meeting', '/meeting/process: ' + err.message);
     } finally {
-      processMeetingBtn.disabled = false;
+      meetingSubmitting = false;
+      syncMeetingSubmitAffordance();
     }
   }
 
@@ -1238,15 +1966,19 @@ CAPTURE_PAGE = """<!doctype html>
   }
   processMeetingBtn.onclick = processMeeting;
 
-  async function loadMeetingHistory() {
+  async function fetchMeetingHistory() {
     meetingHistoryStatus.textContent = 'Loading history...';
     try {
-      const res = await fetch('/meeting/history?limit=20');
-      const data = await res.json();
-      if (data.error) { meetingHistoryStatus.textContent = 'Error: ' + data.error; return; }
+      const data = await hub.fetchJSON('/meeting/history?limit=20', { scope: 'meeting' });
+      if (data.error) {
+        meetingHistoryStatus.textContent = 'Error: ' + data.error;
+        hub.report('meeting', 'warn', '/meeting/history: ' + data.error);
+        return;
+      }
       if (!data.meetings || data.meetings.length === 0) {
         meetingHistoryList.innerHTML = '<div style="color:#64748b;font-size:13px;padding:8px;">No meetings yet.</div>';
         meetingHistoryStatus.textContent = '';
+        hub.ok('meeting');
         return;
       }
       meetingHistoryList.innerHTML = data.meetings.map(m => {
@@ -1267,21 +1999,32 @@ CAPTURE_PAGE = """<!doctype html>
           try {
             const r = await fetch('/meeting/history/' + encodeURIComponent(el.dataset.id), { method: 'DELETE' });
             if (r.ok) loadMeetingHistory();
-          } catch {}
+            else hub.fail('meeting', 'delete meeting failed with HTTP ' + r.status);
+          } catch (e) {
+            hub.fail('meeting', 'delete meeting: ' + e.message);
+          }
         };
       });
       meetingHistoryStatus.textContent = data.meetings.length + ' meetings';
+      hub.ok('meeting');
     } catch (err) {
+      // Recorded by the hub; the panel line keeps the inline explanation.
       meetingHistoryStatus.textContent = 'Error loading history: ' + err.message;
     }
   }
+  const loadMeetingHistory = () => hub.refreshNow('meeting');
+  // Only poll the history endpoint while the meeting panel is on screen.
+  hub.register('meeting', async () => { if (panelVisible(meetingMode)) await fetchMeetingHistory(); });
 
   window.loadMeetingDetail = async function(meetingId) {
     meetingHistoryStatus.textContent = 'Loading meeting...';
     try {
-      const res = await fetch('/meeting/history/' + encodeURIComponent(meetingId));
-      const data = await res.json();
-      if (data.error) { meetingHistoryStatus.textContent = 'Error: ' + data.error; return; }
+      const data = await hub.fetchJSON('/meeting/history/' + encodeURIComponent(meetingId), { scope: 'meeting' });
+      if (data.error) {
+        meetingHistoryStatus.textContent = 'Error: ' + data.error;
+        hub.report('meeting', 'warn', 'load meeting: ' + data.error);
+        return;
+      }
       meetingMeta.innerHTML = '<span>' + data.duration_s + 's audio</span><span>' + data.num_speakers + ' speaker(s)</span><span>' + (data.segments || []).length + ' segments</span>';
       meetingTranscript.innerHTML = (data.segments || []).map(s => {
         const name = s.speaker || 'Speaker ?';
@@ -1304,11 +2047,14 @@ CAPTURE_PAGE = """<!doctype html>
     }
   };
 
-  async function loadSpeakers() {
+  async function fetchSpeakers() {
     try {
-      const res = await fetch('/voiceprints/status');
-      const data = await res.json();
-      if (data.error) { speakerList.innerHTML = '<div style="color:#fb7185;font-size:13px;">Error: ' + data.error + '</div>'; return; }
+      const data = await hub.fetchJSON('/voiceprints/status', { scope: 'speakers' });
+      if (data.error) {
+        speakerList.innerHTML = '<div style="color:#fb7185;font-size:13px;">Error: ' + data.error + '</div>';
+        hub.report('speakers', 'warn', '/voiceprints/status: ' + data.error);
+        return;
+      }
       if (!data.users || data.users.length === 0) {
         speakerList.innerHTML = '<div style="color:#64748b;font-size:13px;">No enrolled speakers. Record and verify your voice, then Enroll.</div>';
         return;
@@ -1331,13 +2077,19 @@ CAPTURE_PAGE = """<!doctype html>
           try {
             const r = await fetch('/voiceprints/device/' + encodeURIComponent(el.dataset.user) + '/' + encodeURIComponent(el.dataset.device), { method: 'DELETE' });
             if (r.ok) loadSpeakers();
-          } catch {}
+            else hub.fail('speakers', 'delete device failed with HTTP ' + r.status);
+          } catch (e) {
+            hub.fail('speakers', 'delete device: ' + e.message);
+          }
         };
       });
     } catch (err) {
+      // The hub already logged it and flipped the shared state pill.
       speakerList.innerHTML = '<div style="color:#fb7185;font-size:13px;">Error: ' + err.message + '</div>';
     }
   }
+  const loadSpeakers = () => hub.refreshNow('speakers');
+  hub.register('speakers', fetchSpeakers);
 
   downloadTranscriptBtn.onclick = () => {
     if (!lastMeetingResult) return;
@@ -1357,30 +2109,40 @@ CAPTURE_PAGE = """<!doctype html>
 
   refreshSpeakersBtn.onclick = loadSpeakers;
 
-  async function refreshDispatchStatus() {
+  async function fetchDispatchStatus() {
+    assistxPill.textContent = 'assistx: checking...';
+    assistxPill.style.borderColor = '#555';
+    assistxPill.style.color = '#9aa7b6';
     try {
-      assistxPill.textContent = 'assistx: checking...';
-      assistxPill.style.borderColor = '#555';
-      assistxPill.style.color = '#9aa7b6';
-      const res = await fetch('/dispatch/status');
-      const data = await res.json();
+      // Probes AssistX with a signed event, so only poll it while the dispatch
+      // panel is visible.
+      const data = await hub.fetchJSON('/dispatch/status', { scope: 'assistx' });
       if (data.assistx_reachable) {
         const probe = data.assistx_webhook_ok ? '' : ' (webhook ' + (data.assistx_webhook_status ?? 'n/a') + ')';
         assistxPill.textContent = 'assistx: connected' + probe + ' (' + data.dispatched_count + ' sent)';
         assistxPill.style.borderColor = '#34d399';
         assistxPill.style.color = '#6ee7b7';
+        if (!data.assistx_webhook_ok) hub.report('assistx', 'warn', 'assistx reachable but webhook ' + (data.assistx_webhook_status ?? 'n/a'));
+        else hub.ok('assistx');
       } else {
         assistxPill.textContent = 'assistx: unreachable';
         assistxPill.style.borderColor = '#fb7185';
         assistxPill.style.color = '#fda4af';
+        hub.report('assistx', 'warn', 'assistx unreachable' + (data.assistx_webhook_error ? ': ' + data.assistx_webhook_error : ''));
       }
       renderExecutionTrace(data.last_dispatch || null);
-    } catch {
+    } catch (err) {
+      // Hub already recorded it; the pill still gets a local explanation.
       assistxPill.textContent = 'assistx: error';
       assistxPill.style.borderColor = '#fb7185';
       assistxPill.style.color = '#fda4af';
     }
   }
+  async function refreshDispatchStatus() {
+    if (!panelVisible(dispatchMode)) return;
+    await fetchDispatchStatus();
+  }
+  hub.register('assistx', refreshDispatchStatus);
 
   async function sendDispatch() {
     const payload = {
@@ -1394,7 +2156,10 @@ CAPTURE_PAGE = """<!doctype html>
     try {
       const meta = JSON.parse(dispatchMeta.value || '{}');
       if (typeof meta === 'object' && !Array.isArray(meta)) payload.metadata = meta;
-    } catch {}
+    } catch (e) {
+      // Say so instead of silently dispatching without the metadata.
+      hub.report('dispatch', 'warn', 'metadata is not valid JSON; dispatching without it');
+    }
     dispatchSendBtn.disabled = true;
     dispatchSendBtn.textContent = 'Sending...';
     try {
@@ -1422,6 +2187,7 @@ CAPTURE_PAGE = """<!doctype html>
       entry.innerHTML = '<div><span class="de-type">' + payload.event_type + '</span><span class="de-time">' + new Date().toLocaleTimeString() + '</span></div>'
         + '<div class="de-error">Network error: ' + err.message + '</div>';
       dispatchLog.prepend(entry);
+      hub.fail('dispatch', '/dispatch/to-assistx: ' + err.message);
     } finally {
       dispatchSendBtn.disabled = false;
       dispatchSendBtn.textContent = 'Send to AssistX';
@@ -1439,7 +2205,9 @@ CAPTURE_PAGE = """<!doctype html>
         autoDispatchToggle.checked = cfg.auto_dispatch === true;
         updateAutoPill();
       }
-    } catch {}
+    } catch (e) {
+      hub.report('dispatch', 'warn', 'stored dispatch config unreadable; using defaults');
+    }
   }
 
   function saveDispatchConfig() {
@@ -1497,6 +2265,8 @@ CAPTURE_PAGE = """<!doctype html>
       renderExecutionTrace(data);
       return data;
     } catch (err) {
+      // A swallowed network error here used to look exactly like "auto-dispatch off".
+      hub.fail('dispatch', 'auto-dispatch ' + eventType + ': ' + err.message);
       return { sent: false, error: err.message };
     }
   }
@@ -1537,10 +2307,23 @@ CAPTURE_PAGE = """<!doctype html>
   switchMode(location.hash.slice(1) || 'agent', { persist: false });
   const savedCount = parseInt(localStorage.getItem('sophia_capture_count') || '0');
   if (savedCount > 0) captureCount.textContent = savedCount + ' capture' + (savedCount !== 1 ? 's' : '') + ' saved';
-  loadSpeakers();
-  refreshGraph();
   updateActionButtons();
   updateDispatchActions();
+  // The single refreshTopStatus() loop that drives every top status icon
+  // (state, net, model, graph, assistx) plus the debug/event panel. Manual
+  // buttons still call hub.refreshNow(scope) for the same refreshers.
+  //
+  // Trust is settled from the SERVER first (P0.1): /session/status is the
+  // verdict and the localStorage mirror is read only when it cannot answer, so
+  // nothing is painted from a cache before the server has had its say. The
+  // module's own timer afterwards only repaints the countdown.
+  const startStatusLoops = () => {
+    if (trust) trust.start();   // countdown repaint only; it never fetches
+    // the ONE refresh loop, trust included
+    hub.start(REFRESH_MS);
+  };
+  if (trust) trust.refresh().then(startStatusLoops, startStatusLoops);
+  else startStatusLoops();
 })();
 </script>
 </body>
@@ -1548,12 +2331,19 @@ CAPTURE_PAGE = """<!doctype html>
 """
 
 
-def _enqueue_capture_outbox(capture_id, user_id, transcript, audio_path, content_type, duration_ms, context) -> None:
-    """Best-effort: queue a failed Neo4j capture write for the reconciliation
-    supervisor to replay when the graph is reachable again."""
+def _enqueue_capture_outbox(capture_id, user_id, transcript, audio_path, content_type, duration_ms, context) -> bool:
+    """Queue a failed Neo4j capture write for the reconciliation supervisor to
+    replay when the graph is reachable again.
+
+    Returns whether the capture is *durably queued*. That boolean is the only
+    thing that separates a queued capture from a lost one: ``graph_pending`` must
+    be set from it, never from "we tried to enqueue", or the response would claim
+    a retry is coming for a write that exists nowhere.
+    """
     outbox = _graph_outbox
     if outbox is None:
-        return
+        logger.warning("no graph outbox available; capture %s is local-only", capture_id)
+        return False
     try:
         outbox.enqueue(
             kind="capture",
@@ -1569,8 +2359,10 @@ def _enqueue_capture_outbox(capture_id, user_id, transcript, audio_path, content
                 "context": context or {},
             },
         )
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         logger.warning("failed to enqueue capture to graph outbox: %s", exc)
+        return False
+    return True
 
 
 def _require_owner_override(config: AppConfig, user_id: str, admin_key: str | None) -> None:
@@ -1585,37 +2377,180 @@ def _require_owner_override(config: AppConfig, user_id: str, admin_key: str | No
         raise HTTPException(status_code=403, detail="Invalid admin enrollment key.")
 
 
-def _safe_upload_suffix(upload: UploadFile, default: str = ".wav") -> str:
-    if upload.filename and "." in upload.filename:
-        suffix = "." + upload.filename.rsplit(".", 1)[-1].lower()
-        if 1 < len(suffix) <= 12:
-            return suffix
-    return default
-
-
-async def _save_upload_for_audio_processing(config: AppConfig, upload: UploadFile, prefix: str) -> Path:
+def _tmp_dir(config: AppConfig) -> Path:
     tmp_dir = Path(config.paths.artifacts_dir) / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    suffix = _safe_upload_suffix(upload, default=".webm")
-    src_path = tmp_dir / f"{prefix}_{uuid.uuid4().hex}{suffix}"
-    src_path.write_bytes(await upload.read())
-    return src_path
+    return tmp_dir
 
 
-def _ensure_wav_for_processing(path: Path) -> Path:
+def _capture_root(config: AppConfig) -> Path:
+    return Path(config.paths.capture_dir or (Path(config.paths.artifacts_dir) / "captures"))
+
+
+def _trusted_session_ttl_ms(config: AppConfig) -> int:
+    minutes = max(0.0, float(getattr(config.auth, "trusted_session_ttl_minutes", 10.0)))
+    return int(minutes * 60 * 1000)
+
+
+def _trusted_sessions_enabled(config: AppConfig) -> bool:
+    return bool(getattr(config.auth, "trusted_session_enabled", True))
+
+
+async def _request_payload(request: Request) -> dict[str, Any]:
+    """Read a small control request from JSON, form or query, in that order.
+
+    ``/session/clear`` is called from a form, a JSON fetch and curl, and none of
+    those callers should have to care which one the server prefers.
+    """
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body:
+            return {str(k): v for k, v in body.items()}
+    except Exception:
+        pass
+    try:
+        form = await request.form()
+        if form:
+            return {str(k): v for k, v in form.items()}
+    except Exception:
+        pass
+    return {str(k): v for k, v in request.query_params.items()}
+
+
+def _record_trusted_session(
+    store: TrustedSessionStore,
+    payload: dict[str, Any],
+    *,
+    user_id: str,
+    session_id: str,
+    device_id: str = "",
+    device_fingerprint: str = "",
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Fold one ``/auth/verify`` result into the trusted-session store (P0.1).
+
+    Accepted -> upsert, which keeps ``created_at_ms`` and pushes ``expires_at_ms``
+    out, so an explicit re-verify *refreshes* trust instead of adding a row.
+    Rejected -> the row for that identity is deleted: a failed verification must
+    not leave the server still trusting the device the user just failed to
+    authenticate with.
+
+    ``device_id`` prefers the client-supplied identifier (that is what the
+    browser will query ``/session/status`` with) and falls back to the matched
+    voiceprint's device.
+    """
+    uid = (user_id or "").strip() or "default"
+    sid = (session_id or "").strip() or "mobile"
+    dev = (device_id or "").strip() or str(payload.get("device_id") or "").strip()
+    fingerprint = (device_fingerprint or "").strip()
+    accepted = bool(payload.get("accepted"))
+    try:
+        if not enabled:
+            return {"trusted": False, "action": "disabled", "user_id": uid, "session_id": sid, "device_id": dev}
+        if accepted:
+            session, action = store.upsert_with_status(
+                user_id=uid,
+                session_id=sid,
+                device_id=dev,
+                device_fingerprint=fingerprint,
+                score=float(payload.get("score") or 0.0),
+                accepted=True,
+                match_source=str(payload.get("match_source") or ""),
+                voiceprint_version_id=str(payload.get("voiceprint_version_id") or ""),
+            )
+            return {
+                "trusted": True,
+                "action": action,
+                "session_key": session.session_key,
+                "expires_at_ms": session.expires_at_ms,
+                "expires_in_ms": session.remaining_ms(),
+                "ttl_ms": store.ttl_ms,
+                "device_id": session.device_id,
+                "user_id": session.user_id,
+                "session_id": session.session_id,
+            }
+        cleared = store.clear(
+            user_id=uid,
+            session_id=sid,
+            device_id=dev,
+            device_fingerprint=fingerprint,
+        )
+        return {
+            "trusted": False,
+            "action": "cleared" if cleared else "unchanged",
+            "expires_at_ms": 0,
+            "expires_in_ms": 0,
+            "ttl_ms": store.ttl_ms,
+            "device_id": dev,
+            "user_id": uid,
+            "session_id": sid,
+        }
+    except Exception as exc:
+        # Trusted sessions are an optimisation over the verify result, never a
+        # precondition for it: a broken store must not fail an accepted verify.
+        logger.warning("could not record trusted session for %s/%s: %s", uid, sid, exc)
+        return {"trusted": False, "action": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+async def _save_upload_for_audio_processing(
+    config: AppConfig,
+    upload: UploadFile,
+    prefix: str,
+    policy: UploadPolicy,
+    *,
+    default_suffix: str = ".webm",
+) -> Path:
+    """Stream one upload into the artifacts tmp dir under ``policy``.
+
+    Applies the shared guardrails (extension, content type, byte cap) before
+    anything downstream touches the bytes; the payload is written in chunks so
+    a large upload never sits fully in memory.
+    """
+    dest_dir = _tmp_dir(config)
+    suffix = upload_dest_path(dest_dir, f"{prefix}_{uuid.uuid4().hex}", upload, default_suffix=default_suffix)
+    await stream_upload_to_path(upload, suffix, policy, default_suffix=default_suffix)
+    return suffix
+
+
+def _ensure_wav_for_processing(config: AppConfig, path: Path) -> Path:
+    """Return a 16 kHz wav for ``path``, converting only when allowed.
+
+    A wav is used as-is. Any other container needs ffmpeg, so it is refused up
+    front with an actionable error when ``runtime.audio_conversion_enabled`` is
+    false — the same gate ``/readyz`` reports, instead of a raw "ffmpeg is not
+    installed" surfacing from a subprocess.
+    """
     if path.suffix.lower() == ".wav":
         return path
-    wav_path = path.with_suffix(".wav")
-    import subprocess
-    result = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(path), "-f", "wav", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", str(wav_path)],
-        capture_output=True,
-        timeout=60,
-    )
-    if result.returncode != 0 or not wav_path.exists():
-        error = result.stderr.decode("utf-8", errors="ignore")[:400]
-        raise RuntimeError(f"ffmpeg conversion failed: {error}")
-    return wav_path
+    _require_audio_conversion(config)
+    # Derive the wav name from the full stem: a ".16k" style intermediate must
+    # not collide with its own source file when ffmpeg rewrites it.
+    wav_path = path.with_name(f"{path.stem}_16k.wav")
+    return convert_audio_to_wav(path, wav_path)
+
+
+def audio_conversion_enabled(config: AppConfig) -> bool:
+    return bool(getattr(config.runtime, "audio_conversion_enabled", True))
+
+
+# One actionable sentence for every "we will not run ffmpeg" answer: what is
+# wrong, and the two ways out of it.
+AUDIO_CONVERSION_DISABLED_DETAIL = (
+    "audio conversion is disabled on this server (SOPHIA_AUDIO_CONVERSION_ENABLED=false), "
+    "so only .wav uploads can be processed; upload wav audio, or enable conversion "
+    "and install ffmpeg in the image"
+)
+
+
+def _require_audio_conversion(config: AppConfig) -> None:
+    """503 when a request needs ffmpeg that this deployment does not run.
+
+    503 (not 422) because nothing about the upload is wrong — the server cannot
+    decode it in this configuration, and ``/readyz`` says the same thing.
+    """
+    if audio_conversion_enabled(config):
+        return
+    raise HTTPException(status_code=503, detail=AUDIO_CONVERSION_DISABLED_DETAIL)
 
 
 def _cleanup_paths(*paths: Path) -> None:
@@ -1628,34 +2563,557 @@ def _cleanup_paths(*paths: Path) -> None:
 
 
 class MeetingTaskManager:
-    """In-memory facade over the durable SQLite-backed MeetingTaskStore.
+    """Thin facade over the durable SQLite-backed MeetingTaskStore.
 
     Kept for backward compatibility with call sites that used the old
-    in-memory dict API (create/update/get). State now survives restart via
-    the SQLite store (LLD §3.1 W-10).
+    in-memory dict API (create/update/get). State now survives restart via the
+    SQLite store (LLD §3.1 W-10) and is bounded by a TTL plus a max retained
+    count so completed meetings cannot pile up forever.
     """
 
-    def __init__(self, store: MeetingTaskStore | None = None):
-        import tempfile
-
-        from ..util.db import Database
-        from .meeting_task_store import MeetingTaskStore
-
+    def __init__(
+        self,
+        store: MeetingTaskStore | None = None,
+        *,
+        ttl_ms: int = DEFAULT_MEETING_TASK_TTL_MS,
+        max_retained: int = DEFAULT_MEETING_TASK_MAX_RETAINED,
+    ):
         if store is None:
             # Fallback path used only when no shared DB is wired in (e.g. some
-            # unit tests). Uses a throwaway in-memory SQLite file.
-            db = Database(Path(tempfile.gettempdir()) / "sophia_meeting_tasks_fallback.sqlite")
-            store = MeetingTaskStore(db)
+            # unit tests). Uses a throwaway per-process SQLite file so parallel
+            # tests never observe each other's tasks.
+            import tempfile
+
+            from ..util.db import Database
+
+            fallback = Path(tempfile.gettempdir()) / f"sophia_meeting_tasks_{os.getpid()}_{uuid.uuid4().hex}.sqlite"
+            db = Database(fallback)
+            store = MeetingTaskStore(db, ttl_ms=ttl_ms, max_retained=max_retained)
         self._store = store
 
-    def create(self, task_id: str) -> None:
-        self._store.create(task_id)
+    def create(self, task_id: str, *, input_path: str | Path | None = None) -> None:
+        self._store.create(task_id, input_path=input_path)
 
     def update(self, task_id: str, status: str, step: str, pct: int, result: Any = None, error: str | None = None) -> None:
         self._store.update(task_id, status, step, pct, result=result, error=error)
 
     def get(self, task_id: str) -> dict[str, Any] | None:
         return self._store.get(task_id)
+
+    def request_cancel(self, task_id: str) -> tuple[dict[str, Any] | None, bool]:
+        return self._store.request_cancel(task_id)
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        return self._store.is_cancel_requested(task_id)
+
+    def settle_cancelled(self, task_id: str, *, pct: int | None = None) -> dict[str, Any] | None:
+        return self._store.settle_cancelled(task_id, pct=pct)
+
+    def recover(self) -> dict[str, Any]:
+        return self._store.recover()
+
+    def prune(self) -> dict[str, int]:
+        return self._store.prune()
+
+    def summary(self) -> dict[str, Any]:
+        return self._store.summary()
+
+
+class MeetingQueueFull(RuntimeError):
+    """No admission slot left: the caller must shed the request, not queue it.
+
+    Carries the depth snapshot taken at rejection time so the route can answer
+    429 without recomputing (and so the numbers in the body are the numbers that
+    caused the rejection).
+    """
+
+    def __init__(self, snapshot: dict[str, Any]) -> None:
+        super().__init__(MEETING_QUEUE_FULL_DETAIL.format(**snapshot))
+        self.snapshot = dict(snapshot)
+        self.retry_after_seconds = int(snapshot["retry_after_seconds"])
+
+
+@dataclass(frozen=True)
+class _QueuedMeeting:
+    """An admitted meeting job that has not been given a worker slot yet."""
+
+    task_id: str
+    factory: Callable[[], Coroutine[Any, Any, None]]
+    loop: asyncio.AbstractEventLoop
+    loop_thread: int
+
+
+@dataclass
+class MeetingJobQueue:
+    """Bounded admission control for meeting processing (reliability plan P1.2).
+
+    Meeting processing is the only expensive job in the box — diarization plus
+    per-segment whisper, all CPU, no GPU — and ``/meeting/process`` used to fire
+    an ``asyncio.create_task`` per request. A burst of uploads therefore meant an
+    unbounded number of jobs each holding a full decoded clip in RAM, which on a
+    CPU-only 2-thread container ends in the OOM killer rather than in a slower
+    meeting.
+
+    The contract is admission control, not a scheduler:
+
+    * at most ``max_concurrency`` meetings run at once;
+    * at most ``max_queue`` more may wait (they hold only their staged upload);
+    * anything past that is rejected — the route turns that into 429 with
+      ``Retry-After`` and deletes the staged bytes. Work is never silently queued.
+
+    Counting is deliberately synchronous and guarded by a ``threading.Lock`` so the
+    bound holds across event loops and threads (a test portal, a uvicorn worker
+    that drives its own loop, a caller admitting from a background thread). Task
+    *creation* still happens on the submitting loop, which is why each entry
+    remembers the loop it was submitted from.
+
+    Slots cannot leak: :meth:`submit` wraps the job so the slot is returned from a
+    ``finally``, which covers success, a pipeline error, a cancellation, and a
+    worker crash that takes the whole process with it (in which case the next
+    process starts with an empty counter and the existing restart recovery settles
+    the abandoned record — see :meth:`MeetingTaskStore.recover`).
+    """
+
+    max_concurrency: int = DEFAULT_MEETING_MAX_CONCURRENCY
+    max_queue: int = DEFAULT_MEETING_MAX_QUEUE
+    retry_after_seconds: int = DEFAULT_MEETING_QUEUE_RETRY_AFTER_SECONDS
+    durable_active: Callable[[], int] | None = None
+    on_job_failure: Callable[[str, BaseException], None] | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _inflight: set[str] = field(default_factory=set, repr=False)
+    _pending: deque[_QueuedMeeting] = field(default_factory=deque, repr=False)
+    _workers: dict[str, asyncio.Task[None]] = field(default_factory=dict, repr=False)
+    _started: int = 0
+    _rejected: int = 0
+
+    def __post_init__(self) -> None:
+        # Clamped rather than validated: a typo'd env var must not stop the voice
+        # agent from booting, and "one at a time, nobody waiting" is a safe floor.
+        self.max_concurrency = max(1, int(self.max_concurrency))
+        self.max_queue = max(0, int(self.max_queue))
+        self.retry_after_seconds = max(1, int(round(float(self.retry_after_seconds))))
+
+    @property
+    def capacity(self) -> int:
+        """Total meetings this process will accept before shedding load."""
+        return self.max_concurrency + self.max_queue
+
+    # -- admission ---------------------------------------------------------
+
+    def durable_active_count(self) -> int:
+        """Meetings another process considers active, from the shared store.
+
+        Best-effort by design: it is a cross-process guard, not the primary
+        bound (the in-process counters are). A probe failure falls open so a
+        database hiccup cannot wedge meeting uploads.
+        """
+        probe = self.durable_active
+        if probe is None:
+            return 0
+        try:
+            return max(0, int(probe()))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("meeting queue depth probe failed; admitting locally: %s", exc)
+            return 0
+
+    def _accepting_locked(self) -> bool:
+        if len(self._inflight) + len(self._pending) >= self.capacity:
+            return False
+        # Sibling worker processes share the task table, so this also caps the
+        # fleet-wide total. It is racy by one admission per process, which is why
+        # multi-worker deployments should divide the budget (see docs).
+        return self.durable_active_count() < self.capacity
+
+    def saturated(self) -> bool:
+        """Whether the next submission would be shed. Cheap enough for the
+        pre-upload check that keeps a rejected request from being staged at all."""
+        with self._lock:
+            return not self._accepting_locked()
+
+    def record_shed(self) -> None:
+        """Count a request refused by the pre-upload check.
+
+        Separate from :meth:`submit` because that check runs before any bytes are
+        staged; without this, ``rejected`` would only ever count uploads that had
+        already been written to disk.
+        """
+        with self._lock:
+            self._rejected += 1
+
+    def submit(
+        self, task_id: str, factory: Callable[[], Coroutine[Any, Any, None]]
+    ) -> str:
+        """Admit ``task_id`` and run its job now, or queue it for a free slot.
+
+        Returns ``"running"`` when a worker slot was free, ``"queued"`` when the
+        job waits for one. Raises :class:`MeetingQueueFull` when neither is
+        possible; the caller owns the staged upload in that case and must delete
+        it rather than leaving a task nobody will run.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError as exc:  # pragma: no cover - submit is always awaited on a loop
+            raise MeetingQueueFull(self.snapshot()) from exc
+        entry = _QueuedMeeting(task_id, factory, loop, threading.get_ident())
+        with self._lock:
+            duplicate = task_id in self._inflight or any(
+                pending.task_id == task_id for pending in self._pending
+            )
+            if duplicate or not self._accepting_locked():
+                self._rejected += 1
+                raise MeetingQueueFull(self._snapshot_locked())
+            if len(self._inflight) < self.max_concurrency:
+                # A running job holds the slot; the waiting room does not.
+                self._inflight.add(task_id)
+                self._started += 1
+                started = True
+            else:
+                self._pending.append(entry)
+                started = False
+        if started:
+            self._spawn(entry)
+        return "running" if started else "queued"
+
+    # -- release -----------------------------------------------------------
+
+    def release(self, task_id: str) -> None:
+        """Return a slot and start the next queued job, oldest first.
+
+        Idempotent, so a cancelled job whose ``finally`` runs after an explicit
+        release cannot free somebody else's slot.
+        """
+        promote: _QueuedMeeting | None = None
+        with self._lock:
+            self._inflight.discard(task_id)
+            self._workers.pop(task_id, None)
+            if self._pending and len(self._inflight) < self.max_concurrency:
+                promote = self._pending.popleft()
+                self._inflight.add(promote.task_id)
+                self._started += 1
+        if promote is not None:
+            self._spawn(promote)
+
+    def _spawn(self, entry: _QueuedMeeting) -> None:
+        loop = entry.loop
+        if loop.is_closed():
+            logger.warning(
+                "meeting %s dropped: its event loop is closed; startup recovery will "
+                "reconcile the record",
+                entry.task_id,
+            )
+            self.release(entry.task_id)
+            return
+        try:
+            if threading.get_ident() == entry.loop_thread:
+                self._launch(entry)
+            else:
+                # Released from another thread (an off-loop caller, a test): hand
+                # the task creation to the loop that owns the job.
+                loop.call_soon_threadsafe(self._launch, entry)
+        except RuntimeError as exc:  # pragma: no cover - loop stopped between checks
+            logger.warning("could not start meeting %s: %s", entry.task_id, exc)
+            self.release(entry.task_id)
+
+    # -- cancellation -------------------------------------------------------
+
+    def cancel(self, task_id: str) -> str:
+        """Act on a user-facing cancel request for one task.
+
+        Returns one of:
+
+        * ``"queued"`` — the task was still in the waiting room and has now been
+          dropped. It held no worker slot, so this frees *queue* depth only; the
+          caller settles the record and deletes the staged upload.
+        * ``"running"`` — a worker owns it. The durable cancel flag is what stops
+          the pipeline, at its next checkpoint; the slot comes back from the job's
+          own ``finally`` as usual. Deliberately *not* an ``asyncio.Task.cancel()``:
+          that would unwind the coroutine mid-``await asyncio.to_thread(...)`` while
+          the worker thread kept running, so a half-finished stage could still write
+          to Neo4j (or to the staged file this process is about to delete) behind a
+          record that already claims the meeting was cancelled.
+        * ``"foreign"`` — this process owns nothing for that id. Nothing is
+          released and nothing is deleted here: another worker process (or a
+          previous one) is responsible, and it will honour the durable flag at its
+          next checkpoint. ``release`` is deliberately not called — it would free
+          whatever slot is currently running instead of the cancelled one.
+
+        Idempotent and safe under concurrency: cancelling twice reports the same
+        outcome and never releases a slot twice.
+        """
+        with self._lock:
+            for index, pending in enumerate(self._pending):
+                if pending.task_id == task_id:
+                    del self._pending[index]
+                    return "queued"
+            if task_id in self._inflight:
+                return "running"
+            return "foreign"
+
+    def _launch(self, entry: _QueuedMeeting) -> None:
+        with self._lock:
+            if entry.task_id in self._workers:
+                return
+            self._workers[entry.task_id] = entry.loop.create_task(self._run(entry))
+
+    async def _run(self, entry: _QueuedMeeting) -> None:
+        try:
+            await entry.factory()
+        except asyncio.CancelledError:
+            # The slot is still freed below. The record stays non-terminal, which
+            # is correct: startup recovery reconciles it to `interrupted` and
+            # deletes the staged upload rather than pretending it finished.
+            raise
+        except Exception as exc:
+            logger.exception("meeting task %s crashed", entry.task_id)
+            if self.on_job_failure is not None:
+                try:
+                    self.on_job_failure(entry.task_id, exc)
+                except Exception:  # pragma: no cover - defensive
+                    logger.exception("could not record failure for meeting %s", entry.task_id)
+        finally:
+            self.release(entry.task_id)
+
+    async def aclose(self, *, timeout: float = 5.0) -> dict[str, int]:
+        """Cancel running jobs and drop queued ones at shutdown.
+
+        A cancelled job frees its slot; a job that never started never took one.
+        Neither is reported as finished: their records stay non-terminal and the
+        next process's recovery marks them `interrupted`.
+        """
+        with self._lock:
+            workers = list(self._workers.values())
+            dropped = [pending.task_id for pending in self._pending]
+            self._pending.clear()
+        for worker in workers:
+            worker.cancel()
+        if workers:
+            await asyncio.wait(workers, timeout=timeout)
+        return {"cancelled": len(workers), "dropped": len(dropped)}
+
+    # -- observability -----------------------------------------------------
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        in_flight = len(self._inflight)
+        queued = len(self._pending)
+        accepting = self._accepting_locked()
+        return {
+            "max_concurrency": self.max_concurrency,
+            "max_queue": self.max_queue,
+            "capacity": self.capacity,
+            "in_flight": in_flight,
+            "queued": queued,
+            "durable_active": self.durable_active_count(),
+            "accepting": accepting,
+            "saturated": not accepting,
+            "retry_after_seconds": self.retry_after_seconds,
+            "started": self._started,
+            "rejected": self._rejected,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Current depth plus the configured limits, for `/status`, `/readyz`,
+        `/meeting/tasks`, and the body of a 429."""
+        with self._lock:
+            return self._snapshot_locked()
+
+
+def _meeting_queue_full_response(snapshot: dict[str, Any]) -> JSONResponse:
+    """429 for a saturated queue: shed the request, do not pretend to queue it.
+
+    Same envelope as the rate limiter's rejection so clients have one shape to
+    handle, with `Retry-After` telling them when a slot might be free again.
+    """
+    retry_after = int(snapshot["retry_after_seconds"])
+    return JSONResponse(
+        status_code=429,
+        content={
+            "ok": False,
+            "error": MEETING_QUEUE_FULL_ERROR,
+            "detail": MEETING_QUEUE_FULL_DETAIL.format(**snapshot),
+            "retry_after_seconds": retry_after,
+            "in_flight": int(snapshot["in_flight"]),
+            "max_concurrency": int(snapshot["max_concurrency"]),
+            "queued": int(snapshot["queued"]),
+            "max_queue": int(snapshot["max_queue"]),
+        },
+        headers={
+            "Retry-After": str(retry_after),
+            "X-Meeting-Queue-In-Flight": str(snapshot["in_flight"]),
+            "X-Meeting-Queue-Queued": str(snapshot["queued"]),
+        },
+    )
+
+
+def _meeting_queue_readiness_check(queue: MeetingJobQueue) -> dict[str, Any]:
+    """Informational readiness entry for the bounded meeting queue.
+
+    Always ``ok``: ``/readyz`` gates the container healthcheck, and a process that
+    is correctly refusing extra meetings is healthy — the 429 at the route is the
+    honest signal. Saturation is reported as depth plus a reason, never as a gate.
+    """
+    snapshot = queue.snapshot()
+    return {
+        "ok": True,
+        "blocking": False,
+        "informational": True,
+        "max_concurrency": snapshot["max_concurrency"],
+        "max_queue": snapshot["max_queue"],
+        "in_flight": snapshot["in_flight"],
+        "queued": snapshot["queued"],
+        "accepting": snapshot["accepting"],
+        "reason": None
+        if snapshot["accepting"]
+        else "meeting queue is full; /meeting/process answers 429 until a slot frees",
+        "note": "backpressure only: a saturated queue never makes the process unready",
+    }
+
+
+def _publish_meeting_cancelled(bus: EventBus, task_id: str, record: dict[str, Any] | None) -> None:
+    """Terminal ``meeting_progress`` frame for a cancelled meeting.
+
+    Published on the bus so a ``/meeting/ws/{task_id}`` subscriber settles the same
+    way it would for a failure, and so a client that attaches *after* the cancel
+    still finds the record (the websocket then synthesises the frame from it).
+    """
+    bus.publish(
+        "meeting_progress",
+        {
+            "task_id": task_id,
+            "step": MEETING_CANCELLED_STEP,
+            "status": "interrupted",
+            "pct": int((record or {}).get("progress_pct") or 0),
+            "cancelled": True,
+            "error": MEETING_CANCELLED_ERROR,
+        },
+    )
+
+
+def _meeting_cancel_response(
+    status_code: int,
+    task_id: str,
+    *,
+    ok: bool,
+    detail: str,
+    error: str | None = None,
+    cancelled: bool = False,
+    settled: bool = False,
+    record: dict[str, Any] | None = None,
+) -> JSONResponse:
+    """Body for every ``/meeting/cancel`` answer.
+
+    The settled record rides along so a client that asked to cancel learns the
+    outcome from the same response instead of immediately polling again — which
+    matters for the 409 case, where the current status is the whole answer.
+    """
+    body: dict[str, Any] = {
+        "ok": ok,
+        "task_id": task_id,
+        "cancelled": cancelled,
+        "settled": settled,
+        "detail": detail,
+    }
+    if error is not None:
+        body["error"] = error
+    elif ok:
+        body["error"] = MEETING_CANCEL_ACKNOWLEDGED
+    if record is not None:
+        body["task"] = record
+        body["status"] = record.get("status")
+        body["step"] = record.get("step")
+    return JSONResponse(status_code=status_code, content=body)
+
+
+def _meeting_speaker_label(seg: dict) -> str:
+    name = seg.get("name")
+    if name:
+        return str(name)
+    spk = int(seg.get("speaker", -1))
+    return f"Speaker {spk + 1}" if spk >= 0 else "?"
+
+
+def _meeting_speakers_event(task_id: str, segments: list[dict]) -> dict[str, Any]:
+    """Payload for the ``meeting_speakers`` event: labels known pre-transcription."""
+    labels = [
+        {
+            "speaker": int(s.get("speaker", -1)),
+            "speaker_label": _meeting_speaker_label(s),
+            "start": s.get("start"),
+            "end": s.get("end"),
+            "cluster_confidence": s.get("cluster_confidence"),
+        }
+        for s in segments
+    ]
+    return {
+        "task_id": task_id,
+        "total": len(labels),
+        "num_speakers": len({s["speaker"] for s in labels if s["speaker"] >= 0}),
+        "segments": labels,
+    }
+
+
+def _meeting_segment_event(
+    task_id: str,
+    seg: dict,
+    index: int,
+    total: int,
+    label: str,
+    text: str,
+    pct: int,
+    *,
+    status: str,
+) -> dict[str, Any]:
+    """Payload for the per-segment ``meeting_segment`` stream event."""
+    return {
+        "task_id": task_id,
+        "index": index,
+        "total": total,
+        "start": seg.get("start"),
+        "end": seg.get("end"),
+        "speaker": int(seg.get("speaker", -1)),
+        "speaker_label": label,
+        "cluster_confidence": seg.get("cluster_confidence"),
+        "transcript": text,
+        "status": status,
+        "pct": pct,
+    }
+
+
+def _convert_audio_to_wav(in_path: Path, wav_path: Path) -> None:
+    """Decode an arbitrary uploaded container into 16 kHz mono PCM16 WAV.
+
+    Module-level (rather than inlined) so tests can stub the ffmpeg subprocess
+    without shelling out. Raises ``AudioConversionError`` with sanitized stderr
+    on failure, which the caller records in the task payload and the log.
+    """
+    convert_audio_to_wav(in_path, wav_path)
+
+
+class MeetingCancelled(Exception):
+    """Raised at a pipeline checkpoint when the task was cancel-requested.
+
+    Internal control flow for ``POST /meeting/cancel``: the pipeline is *not*
+    interrupted mid-``asyncio.to_thread`` (a Python thread cannot be), so the
+    cancel takes effect here — before the next slow step — and the caller
+    settles the record through the same terminal conventions as restart
+    recovery.
+    """
+
+
+def _meeting_checkpoint(meeting_tasks: MeetingTaskManager, task_id: str) -> None:
+    """Stop a meeting here if it has been asked to stop.
+
+    Reads the durable flag rather than an in-process one so a cancel reaches a
+    worker running in a *sibling* process (multi-worker deployments share the
+    task table). Best-effort: a store read failure must not kill a meeting that
+    is otherwise fine, so it falls through to the next stage.
+    """
+    try:
+        requested = meeting_tasks.is_cancel_requested(task_id)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("meeting %s cancel checkpoint failed to read state: %s", task_id, exc)
+        return
+    if requested:
+        raise MeetingCancelled(MEETING_CANCELLED_ERROR)
 
 
 async def _process_meeting_background(
@@ -1665,35 +3123,68 @@ async def _process_meeting_background(
     manager: SessionManager,
     intent_provider: Any | None,
     task_id: str,
-    audio_data: bytes,
+    input_path: Path,
     summarize: bool,
     max_speakers: int | None,
 ) -> None:
-    tmp_dir = Path(config.paths.artifacts_dir) / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    in_path = tmp_dir / f"meeting_{task_id}.webm"
-    wav_path = in_path.with_suffix(".wav")
+    """Process one meeting upload, publishing progress + segment events.
+
+    The upload is consumed from ``input_path``, which the request handler has
+    already streamed to disk under the shared upload policy — nothing large is
+    held in memory, and the staged file is removed on every exit path.
+
+    Every slow step (ffmpeg, diarization, per-segment transcription,
+    summarization, Neo4j write) runs in a worker thread via ``asyncio.to_thread``
+    so the event loop stays free: that is what makes the WebSocket subscribers
+    registered on ``bus`` (see ``/meeting/ws/{task_id}``) receive progress while
+    the task is still running instead of all at once when it finishes. Event
+    publishing itself always happens on the loop thread.
+
+    Cancellation (``POST /meeting/cancel``) is cooperative: :func:`_meeting_checkpoint`
+    raises :class:`MeetingCancelled` before every slow step, and the flag it reads is
+    durable, so the request works against a worker in *another* process too. The
+    honest boundary is the same one the queue documents — a thread already inside
+    ``asyncio.to_thread`` is not interrupted, it finishes its stage and the
+    cancellation takes effect at the checkpoint after it. A stage that has already
+    written to the graph is not rolled back.
+    """
+    in_path = Path(input_path)
+    wav_path = in_path.with_name(f"{in_path.stem}_16k.wav")
     try:
+        _meeting_checkpoint(meeting_tasks, task_id)
+        if not in_path.exists():
+            raise RuntimeError(f"staged upload for task {task_id} is missing ({in_path.name})")
         meeting_tasks.update(task_id, "processing", "converting audio", 5)
         bus.publish("meeting_progress", {"task_id": task_id, "step": "converting", "pct": 5})
-        in_path.write_bytes(audio_data)
-        import subprocess
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_path), "-f", "wav", "-acodec", "pcm_s16le",
-             "-ac", "1", "-ar", "16000", str(wav_path)],
-            capture_output=True, timeout=60,
-        )
-        if not wav_path.exists():
-            raise RuntimeError("ffmpeg conversion failed")
-        samples, sr = read_wav(wav_path)
-        duration_s = len(samples) / sr
-        if duration_s < 1.0:
-            raise RuntimeError("Audio too short (<1s)")
+        _meeting_checkpoint(meeting_tasks, task_id)
+        if audio_conversion_enabled(config):
+            try:
+                await asyncio.to_thread(_convert_audio_to_wav, in_path, wav_path)
+            except AudioConversionError as exc:
+                logger.warning("meeting %s ffmpeg conversion failed: %s", task_id, exc.stderr or exc)
+                raise
+            decode_path = wav_path
+        else:
+            # Conversion is off: wav uploads are decoded in process rather than
+            # shelling out to ffmpeg, and anything else is refused by name. The
+            # route already rejected those with a 503; this is the guard for a
+            # task queued before the setting changed.
+            if in_path.suffix.lower() != ".wav":
+                raise AudioConversionError(AUDIO_CONVERSION_DISABLED_DETAIL)
+            decode_path = in_path
+        _meeting_checkpoint(meeting_tasks, task_id)
+        samples, sr = await asyncio.to_thread(read_wav, decode_path)
+        duration_s = enforce_audio_duration(MEETING_AUDIO_POLICY, samples, sr, status_code=422)
 
+        _meeting_checkpoint(meeting_tasks, task_id)
         meeting_tasks.update(task_id, "processing", "diarizing speakers", 20)
         bus.publish("meeting_progress", {"task_id": task_id, "step": "diarizing", "pct": 20})
-        segments = diarize(samples, sr, max_speakers=max_speakers)
+        segments = await asyncio.to_thread(diarize, samples, sr, max_speakers=max_speakers)
+        # Speaker labels are known as soon as clustering finishes; publish them
+        # before transcription so live clients can render the speaker timeline.
+        bus.publish("meeting_speakers", _meeting_speakers_event(task_id, segments))
 
+        _meeting_checkpoint(meeting_tasks, task_id)
         meeting_tasks.update(task_id, "processing", "identifying speakers", 35)
         bus.publish("meeting_progress", {"task_id": task_id, "step": "identifying", "pct": 35})
         registry = VoiceprintRegistry(Path(config.paths.artifacts_dir) / "results.sqlite")
@@ -1704,27 +3195,41 @@ async def _process_meeting_background(
                 enrolled[uid] = rec
         if enrolled:
             embedder = SpeakerEmbedder()
-            segments = identify_speakers(segments, enrolled, embedder, sr, samples)
+            segments = await asyncio.to_thread(
+                identify_speakers, segments, enrolled, embedder, sr, samples
+            )
+            bus.publish("meeting_speakers", _meeting_speakers_event(task_id, segments))
 
         n_segs = len(segments)
         full_transcript_parts = []
         for idx, seg in enumerate(segments):
+            # Per-segment: this is the checkpoint that makes cancelling a long
+            # meeting actually useful. The granularity is one segment of whisper,
+            # which is the smallest unit the pipeline publishes anyway.
+            _meeting_checkpoint(meeting_tasks, task_id)
             start_samp = int(seg["start"] * sr)
             end_samp = int(seg["end"] * sr)
             chunk = samples[start_samp:end_samp]
+            label = _meeting_speaker_label(seg)
+            pct = 40 + int(50 * (idx / n_segs)) if n_segs else 40
             if len(chunk) < int(sr * 0.3):
                 seg["transcript"] = ""
+                bus.publish("meeting_segment", _meeting_segment_event(
+                    task_id, seg, idx, n_segs, label, "", pct, status="skipped",
+                ))
                 continue
-            pct = 40 + int(50 * (idx / n_segs)) if n_segs else 40
             meeting_tasks.update(task_id, "processing", f"transcribing segment {idx+1}/{n_segs}", pct)
             bus.publish("meeting_progress", {"task_id": task_id, "step": "transcribing", "pct": pct, "segment": idx + 1, "total": n_segs})
-            text = refine_transcript(chunk, sr, config.stt)
+            text = await asyncio.to_thread(refine_transcript, chunk, sr, config.stt)
             seg["transcript"] = text
-            name = seg.get("name", f"Speaker {seg['speaker'] + 1}")
-            full_transcript_parts.append(f"[{name}]: {text}")
+            full_transcript_parts.append(f"[{label}]: {text}")
+            bus.publish("meeting_segment", _meeting_segment_event(
+                task_id, seg, idx, n_segs, label, text, pct, status="done",
+            ))
 
         summary = None
         if summarize and full_transcript_parts:
+            _meeting_checkpoint(meeting_tasks, task_id)
             meeting_tasks.update(task_id, "processing", "summarizing", 92)
             bus.publish("meeting_progress", {"task_id": task_id, "step": "summarizing", "pct": 92})
             meeting_text = "\n".join(full_transcript_parts)
@@ -1737,9 +3242,11 @@ async def _process_meeting_background(
             )
             try:
                 if intent_provider:
-                    summary = intent_provider.complete(prompt).content.strip()
+                    summary = (await asyncio.to_thread(
+                        lambda: intent_provider.complete(prompt).content.strip(),
+                    ))
                 else:
-                    summary = manager.pipeline.ralph.run(prompt)
+                    summary = await asyncio.to_thread(manager.pipeline.ralph.run, prompt)
             except Exception:
                 summary = None
 
@@ -1749,11 +3256,13 @@ async def _process_meeting_background(
         graph_pending = False
         graph_error = None
         if config.neo4j.password:
+            _meeting_checkpoint(meeting_tasks, task_id)
             meeting_tasks.update(task_id, "processing", "saving to graph", 95)
             bus.publish("meeting_progress", {"task_id": task_id, "step": "saving", "pct": 95})
             try:
                 from ..auth.neo4j_ingest import save_meeting_to_neo4j
-                save_meeting_to_neo4j(
+                await asyncio.to_thread(
+                    save_meeting_to_neo4j,
                     config.neo4j.uri,
                     config.neo4j.user,
                     config.neo4j.password,
@@ -1804,14 +3313,43 @@ async def _process_meeting_background(
         }
         meeting_tasks.update(task_id, "completed", "done", 100, result=result)
         bus.publish("meeting_progress", {"task_id": task_id, "step": "done", "pct": 100})
+    except MeetingCancelled:
+        # Cooperative cancellation at a checkpoint. Settled through the store so the
+        # record, the staged file and the terminal event all say the same thing, and
+        # so the stage that was in flight when the cancel arrived is reported as the
+        # point it stopped at rather than as progress that never happened.
+        record = meeting_tasks.settle_cancelled(task_id)
+        bus.publish(
+            "meeting_progress",
+            {
+                "task_id": task_id,
+                "step": MEETING_CANCELLED_STEP,
+                "status": "interrupted",
+                "pct": int((record or {}).get("progress_pct") or 0),
+                "cancelled": True,
+                "error": MEETING_CANCELLED_ERROR,
+            },
+        )
+    except HTTPException as exc:
+        # A user-correctable rejection (too short, too long) that only becomes
+        # visible after ffmpeg has decoded the file. Surfaced verbatim so the UI
+        # can tell "your clip is unusable" apart from "the pipeline broke".
+        error_msg = str(exc.detail)
+        meeting_tasks.update(task_id, "error", "failed", 0, error=error_msg)
+        bus.publish("meeting_progress", {"task_id": task_id, "step": "error", "error": error_msg})
+    except AudioConversionError as exc:
+        error_msg = f"{exc}"
+        if exc.stderr:
+            error_msg = f"{error_msg}: {exc.stderr}"
+        logger.warning("meeting %s decode failed: %s", task_id, exc.stderr or exc)
+        meeting_tasks.update(task_id, "error", "failed", 0, error=error_msg)
+        bus.publish("meeting_progress", {"task_id": task_id, "step": "error", "error": error_msg})
     except Exception as exc:
         error_msg = f"{type(exc).__name__}: {exc}"
         meeting_tasks.update(task_id, "error", "failed", 0, error=error_msg)
         bus.publish("meeting_progress", {"task_id": task_id, "step": "error", "error": error_msg})
     finally:
-        for p in [in_path, wav_path]:
-            if p.exists():
-                p.unlink(missing_ok=True)
+        _cleanup_paths(in_path, wav_path)
 
 
 async def _background_extract(assistant, conversation: str, session_id: str, user_id: str, bus) -> None:
@@ -1842,7 +3380,19 @@ async def _background_extract(assistant, conversation: str, session_id: str, use
 
 def create_app(config: AppConfig) -> FastAPI:
     app = FastAPI(title="Sophia Voice Agent", version="0.1.0")
-    install_rate_limiter(app)
+    # Installed first so it runs innermost: a 413 from the pre-check is still
+    # answered through the request-hardening and rate-limit middleware.
+    # §5: reject an oversized body from its Content-Length before multipart
+    # parsing spools it to disk. The per-route policy still caps the file.
+    install_upload_size_guard(app, UPLOAD_ROUTE_POLICIES)
+    # P1.2 follow-up: cancelling is a POST like `/meeting/process`, so it gets its
+    # own rule here, beside the meeting queue it protects, rather than an unbounded
+    # route. Generous next to the upload rule (6/300s) because a cancel is cheap —
+    # no bytes staged, no pipeline started — and a user pressing "Cancel" twice, or
+    # a UI retry loop, must never be the thing that trips the limiter. It exists to
+    # stop a scripted client hammering the durable task table, not to ration users.
+    rate_limiter = install_rate_limiter(app)
+    rate_limiter.rules = (*rate_limiter.rules, MEETING_CANCEL_RATE_LIMIT)
     install_request_hardening(app)
     bus = EventBus()
     manager = SessionManager(
@@ -1855,20 +3405,58 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.manager = manager
     app.state.events = bus
     app.state.assistant = Assistant(config)
-    from ..server.graph_outbox import GraphOutbox
+    from ..server.graph_outbox import OUTBOX_DB_NAME, GraphOutbox
     from ..server.reconciliation_supervisor import ReconciliationSupervisor
     from ..util.db import Database
     from .meeting_task_store import MeetingTaskStore
 
     app.state.task_db = Database(Path(config.paths.artifacts_dir) / "results.sqlite")
     app.state.assistant.db = app.state.task_db
-    app.state.graph_outbox = GraphOutbox(Path(config.paths.artifacts_dir) / "results.sqlite")
+    app.state.graph_outbox = GraphOutbox(Path(config.paths.artifacts_dir) / OUTBOX_DB_NAME)
     global _graph_outbox
     _graph_outbox = app.state.graph_outbox
     # W-10: meeting task progress is persisted to SQLite (task_state, not memory).
-    app.state.meeting_tasks = MeetingTaskManager(MeetingTaskStore(app.state.task_db))
+    # Retention is bounded by a TTL and a max retained count, and any task left
+    # in a non-terminal state by a previous process is reconciled here so the UI
+    # sees a terminal answer after a restart instead of an eternal "processing".
+    app.state.meeting_tasks = MeetingTaskManager(
+        MeetingTaskStore(
+            app.state.task_db,
+            ttl_ms=int(config.runtime.meeting_task_ttl_hours * 60 * 60 * 1000),
+            max_retained=int(config.runtime.meeting_task_max_retained),
+            staged_root=_tmp_dir(config),
+        )
+    )
     meeting_tasks = app.state.meeting_tasks
+    app.state.meeting_task_recovery = meeting_tasks.recover()
+    # P1.2: bounded worker queue. Recovery runs first on purpose — it settles the
+    # records a dead process left `queued`/`processing`, so those abandoned
+    # meetings cannot keep consuming admission budget (the queue counts the shared
+    # task table as well as its own counters, which is what makes the bound hold
+    # across worker processes).
+    app.state.meeting_queue = MeetingJobQueue(
+        max_concurrency=config.runtime.meeting_max_concurrency,
+        max_queue=config.runtime.meeting_max_queue,
+        retry_after_seconds=config.runtime.meeting_queue_retry_after_seconds,
+        durable_active=lambda: int(meeting_tasks.summary()["counts"]["active"]),
+        on_job_failure=lambda task_id, exc: meeting_tasks.update(
+            task_id, "error", "failed", 0, error=f"{type(exc).__name__}: {exc}"
+        ),
+    )
+    meeting_queue = app.state.meeting_queue
     app.state.registry = VoiceprintRegistry(Path(config.paths.artifacts_dir) / "results.sqlite", config)
+    # P0.1: trusted voice sessions live server-side, in their own SQLite file
+    # next to the other artifacts. This is the source of truth the browser cache
+    # mirrors, so it is built at construction (not on startup) and swept of
+    # expired rows immediately: a restart must not resurrect trust that has
+    # already timed out while the process was down.
+    app.state.trusted_sessions = TrustedSessionStore(
+        Path(config.paths.artifacts_dir) / "trusted_sessions.sqlite",
+        ttl_ms=_trusted_session_ttl_ms(config),
+    )
+    app.state.trusted_sessions_pruned = app.state.trusted_sessions.prune_expired()
+    if app.state.trusted_sessions_pruned:
+        logger.info("pruned %d expired trusted session(s) at startup", app.state.trusted_sessions_pruned)
 
     from .relay.api import create_relay_router
     from .relay.broker import RelayBroker
@@ -1890,6 +3478,18 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.on_event("shutdown")
     async def _stop_relay_worker() -> None:
         await app.state.relay_worker.stop()
+
+    @app.on_event("shutdown")
+    async def _stop_meeting_workers() -> None:
+        # Free every slot on the way out instead of leaving the counters (and the
+        # worker threads behind `asyncio.to_thread`) to a process teardown.
+        report = await app.state.meeting_queue.aclose()
+        if report["cancelled"] or report["dropped"]:
+            logger.info(
+                "meeting queue shutdown: %d running job(s) cancelled, %d queued job(s) dropped",
+                report["cancelled"],
+                report["dropped"],
+            )
 
     app.state.supervisor = ReconciliationSupervisor(
         config,
@@ -1988,15 +3588,49 @@ def create_app(config: AppConfig) -> FastAPI:
         }
         return context
 
-    def _log_voice_ui_event_to_neo4j(event_type: str, payload: dict[str, Any]) -> bool:
+    def _graph_policy() -> GraphWritePolicy:
+        """The write policy this deployment enforces (connect/transaction/ceiling)."""
+        return GraphWritePolicy.from_config(config.neo4j)
+
+    def _graph_endpoint(kind: str) -> tuple[str, str, str, str | None]:
+        """Circuit-breaker key for graph work reached from a request path.
+
+        Deliberately the same shape as the ingest and voiceprint modules'
+        ``(kind, uri, user, database)`` key: one outage then opens *one* breaker
+        for every writer instead of one per call site, and ``kind`` keeps reads and
+        writes on separate breakers so a graph that answers ``MATCH``es but rejects
+        writes still gets captures through.
+        """
+        return (kind, config.neo4j.uri, config.neo4j.user, config.neo4j.database)
+
+    async def _log_voice_ui_event_to_neo4j(event_type: str, payload: dict[str, Any]) -> bool:
+        """Record one UI voice event in the graph, bounded by the write policy.
+
+        Same contract as before — ``True`` only when the graph really has the
+        event — but bounded three ways it was not:
+
+        1. the driver carries the policy's connect/transaction timeouts instead of
+           the driver's 30 s default;
+        2. the whole call runs under the request ceiling on a daemon thread, and
+           off the event loop, so a blackholed graph cannot stall verify/enroll for
+           longer than the ceiling or freeze every other request meanwhile;
+        3. the write result is consumed explicitly. An unconsumed auto-commit
+           result is only drained best-effort by ``Session.close()``, and that drain
+           swallows its own errors — which is how a write that failed during close
+           used to be reported as logged.
+        """
         if not config.neo4j.password:
             return False
-        try:
-            from neo4j import GraphDatabase
-            driver = GraphDatabase.driver(config.neo4j.uri, auth=(config.neo4j.user, config.neo4j.password))
-            with driver.session(database=config.neo4j.database) as sess:
-                sess.run(
-                    """
+        policy = _graph_policy()
+        event_id = payload.get("event_id") or uuid.uuid4().hex
+
+        def write_event() -> None:
+            driver = graph_driver(config.neo4j.uri, config.neo4j.user, config.neo4j.password, policy=policy)
+            try:
+                with driver.session(database=config.neo4j.database) as sess:
+                    sess.run(
+                        graph_query(
+                            """
                     CREATE (e:SophiaVoiceUiEvent {
                       id: $id,
                       event_type: $event_type,
@@ -2009,37 +3643,45 @@ def create_app(config: AppConfig) -> FastAPI:
                       payload_json: $payload_json
                     })
                     """,
-                    id=payload.get("event_id") or uuid.uuid4().hex,
-                    event_type=event_type,
-                    user_id=payload.get("user_id"),
-                    session_id=payload.get("session_id"),
-                    accepted=payload.get("accepted"),
-                    score=payload.get("score"),
-                    source=payload.get("source"),
-                    ts_ms=payload.get("ts_ms") or now_ms(),
-                    payload_json=json.dumps(payload, default=str),
-                )
-            driver.close()
-            return True
-        except Exception as exc:
-            bus.publish("neo4j_voice_ui_event_error", {"event_type": event_type, "error": f"{type(exc).__name__}: {exc}"})
-            return False
+                            policy=policy,
+                        ),
+                        id=event_id,
+                        event_type=event_type,
+                        user_id=payload.get("user_id"),
+                        session_id=payload.get("session_id"),
+                        accepted=payload.get("accepted"),
+                        score=payload.get("score"),
+                        source=payload.get("source"),
+                        ts_ms=payload.get("ts_ms") or now_ms(),
+                        payload_json=json.dumps(payload, default=str),
+                    ).consume()
+            finally:
+                driver.close()
+
+        outcome = await asyncio.to_thread(
+            guarded_graph_call,
+            _graph_endpoint("write"),
+            write_event,
+            policy=policy,
+            label=f"voice ui event {event_type}",
+        )
+        if not outcome.ok:
+            bus.publish("neo4j_voice_ui_event_error", {"event_type": event_type, "error": outcome.error})
+        return outcome.ok
 
     def _voiceprint_registry() -> VoiceprintRegistry:
         return VoiceprintRegistry(Path(config.paths.artifacts_dir) / "results.sqlite", config)
 
     def _neo4j_write_status() -> dict[str, Any]:
-        password_configured = bool(config.neo4j.password)
-        return {
-            "uri": config.neo4j.uri,
-            "user": config.neo4j.user,
-            "database": config.neo4j.database,
-            "password_configured": password_configured,
-            "password_file": config.neo4j.password_file,
-            "write_ready": password_configured,
-            "write_reason": None if password_configured else "Neo4j password not configured",
-            "default_speaker_name": config.neo4j.default_speaker_name,
-        }
+        return graph_write_status(config)
+
+    def _trusted_session_summary(state: Any) -> dict[str, Any]:
+        """Trusted-session counters for ``/status``, never fatal to the probe."""
+        try:
+            return state.trusted_sessions.summary()
+        except Exception as exc:  # pragma: no cover - diagnostics only
+            logger.warning("trusted session summary failed: %s", exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     @app.get("/", response_class=HTMLResponse)
     async def homepage() -> HTMLResponse:
@@ -2198,14 +3840,15 @@ document.querySelector('#mic').onclick = async () => {
         user_id: str = Form(default="default"),
         session_id: str = Form(default="console"),
     ) -> Response:
-        src_path = await _save_upload_for_audio_processing(config, audio, "voice-login")
+        src_path = await _save_upload_for_audio_processing(config, audio, "voice-login", VERIFY_AUDIO_POLICY)
         wav_path = src_path
         try:
-            wav_path = _ensure_wav_for_processing(src_path)
+            wav_path = _ensure_wav_for_processing(config, src_path)
             samples, sr = read_wav(str(wav_path))
+            enforce_audio_duration(VERIFY_AUDIO_POLICY, samples, sr)
             payload = verify_audio_segment(config, session_id, user_id, samples, sr)
             payload["source"] = "ui_voice_login"
-            payload["neo4j_logged"] = _log_voice_ui_event_to_neo4j("voice_auth_verified", payload)
+            payload["neo4j_logged"] = await _log_voice_ui_event_to_neo4j("voice_auth_verified", payload)
             bus.publish("ui_voice_auth_verified", payload)
             if not payload.get("accepted"):
                 if not payload.get("voiceprint_version_id"):
@@ -2232,6 +3875,11 @@ document.querySelector('#mic').onclick = async () => {
                 secure=_cookie_secure(request, config),
             )
             return resp
+        except HTTPException:
+            raise
+        except AudioConversionError as exc:
+            logger.warning("voice-login upload could not be decoded: %s", exc.stderr or exc)
+            raise HTTPException(status_code=422, detail=f"Unreadable audio: {exc}") from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         finally:
@@ -2306,13 +3954,20 @@ document.querySelector('#mic').onclick = async () => {
         return {"ok": True, "service": "sophia-voice-agent"}
 
     @app.get("/readyz")
-    async def readyz() -> dict[str, Any]:
-        artifacts = Path(config.paths.artifacts_dir)
-        return {
-            "ok": artifacts.exists() and artifacts.is_dir(),
-            "protocol": config.server.protocol,
-            "artifacts_dir": str(artifacts),
-        }
+    async def readyz() -> Response:
+        # Readiness gates the container healthcheck: only core local work
+        # (filesystem, registry DB, protocol, model config) can fail it. Graph
+        # and optional engines are reported as degraded signals instead.
+        report = build_readiness_report(config)
+        # P1.2: the bounded meeting queue is reported, never gated. A process that
+        # is correctly shedding extra meetings is healthy; `/meeting/process`
+        # answering 429 is the honest signal.
+        report["checks"]["meeting_queue"] = _meeting_queue_readiness_check(meeting_queue)
+        return JSONResponse(
+            status_code=200 if report["ok"] else 503,
+            content=report,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
@@ -2350,7 +4005,15 @@ document.querySelector('#mic').onclick = async () => {
             },
             "artifacts_dir": config.paths.artifacts_dir,
             "voiceprint_db": str(Path(config.paths.artifacts_dir) / "results.sqlite"),
+            "trusted_session_db": str(Path(config.paths.artifacts_dir) / "trusted_sessions.sqlite"),
+            "trusted_sessions": {
+                "enabled": _trusted_sessions_enabled(config),
+                **_trusted_session_summary(app.state),
+            },
             "capture_dir": config.paths.capture_dir or str(Path(config.paths.artifacts_dir) / "captures"),
+            # P1.2: the admission bound and its current depth, so a burst of
+            # uploads is diagnosable without reading logs.
+            "meeting_queue": meeting_queue.snapshot(),
         }
 
     @app.get("/memory-graph/status")
@@ -2362,21 +4025,131 @@ document.querySelector('#mic').onclick = async () => {
         audio: UploadFile = File(...),
         user_id: str = Form(default="default"),
         session_id: str = Form(default="mobile"),
+        device_id: str = Form(default=""),
+        device_fingerprint: str = Form(default=""),
     ) -> dict[str, Any]:
-        src_path = await _save_upload_for_audio_processing(config, audio, "verify")
+        src_path = await _save_upload_for_audio_processing(config, audio, "verify", VERIFY_AUDIO_POLICY)
         wav_path = src_path
         try:
-            wav_path = _ensure_wav_for_processing(src_path)
+            wav_path = _ensure_wav_for_processing(config, src_path)
             samples, sr = read_wav(str(wav_path))
+            enforce_audio_duration(VERIFY_AUDIO_POLICY, samples, sr)
             payload = verify_audio_segment(config, session_id, user_id, samples, sr)
             payload["source"] = "ui_auto_verify"
-            payload["neo4j_logged"] = _log_voice_ui_event_to_neo4j("voice_auth_verified", payload)
+            payload["neo4j_logged"] = await _log_voice_ui_event_to_neo4j("voice_auth_verified", payload)
+            # P0.1: the accepted verification is recorded server-side before the
+            # answer goes out, so the response can hand the client the exact
+            # session (and expiry) the server now trusts.
+            payload["trusted_session"] = _record_trusted_session(
+                app.state.trusted_sessions,
+                payload,
+                user_id=user_id,
+                session_id=session_id,
+                device_id=device_id,
+                device_fingerprint=device_fingerprint,
+                enabled=_trusted_sessions_enabled(config),
+            )
             bus.publish("ui_voice_auth_verified", payload)
             return {"ok": True, **payload}
+        except HTTPException:
+            raise
+        except AudioConversionError as exc:
+            logger.warning("verify upload could not be decoded: %s", exc.stderr or exc)
+            raise HTTPException(status_code=422, detail=f"Unreadable audio: {exc}") from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         finally:
             _cleanup_paths(src_path, wav_path if wav_path != src_path else Path("__missing__"))
+
+    @app.get("/session/status")
+    async def session_status(
+        user_id: str = "default",
+        session_id: str = "mobile",
+        device_id: str = "",
+        device_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Server-side answer to "is this device trusted right now?" (P0.1).
+
+        The browser may render its cached session optimistically, but this is
+        what decides: an expired session is reported as untrusted *and* deleted,
+        so a stale local cache cannot outlive the server's verdict. Always 200 —
+        "not trusted" is a normal answer, not an error.
+        """
+        store = app.state.trusted_sessions
+        uid = (user_id or "").strip() or "default"
+        sid = (session_id or "").strip() or "mobile"
+        if not _trusted_sessions_enabled(config):
+            status = TrustedSessionStatus(None, "disabled", store.now_ms())
+        else:
+            # A client with no stable device id still gets the truth: fall back
+            # to the newest valid session for the (user, session) pair.
+            status = store.status(
+                user_id=uid,
+                session_id=sid,
+                device_id=device_id,
+                device_fingerprint=device_fingerprint,
+                any_device=not (device_id.strip() or device_fingerprint.strip()),
+            )
+        body = {
+            "ok": True,
+            "source": "server",
+            "enabled": _trusted_sessions_enabled(config),
+            "user_id": uid,
+            "session_id": sid,
+            "device_id": (device_id or "").strip(),
+            "device_fingerprint": (device_fingerprint or "").strip(),
+            **status.to_dict(ttl_ms=store.ttl_ms),
+        }
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    @app.post("/session/clear")
+    async def session_clear(request: Request) -> dict[str, Any]:
+        """Forget trusted sessions server-side (``Forget trusted session``).
+
+        Accepts JSON, form or query parameters. With a device identity it clears
+        exactly that session; without one it clears every device bound to the
+        (user, session) pair; ``all=true`` clears the whole user.
+        """
+        store = app.state.trusted_sessions
+        body = await _request_payload(request)
+        uid = str(body.get("user_id") or "default").strip() or "default"
+        sid = str(body.get("session_id") or "mobile").strip() or "mobile"
+        dev = str(body.get("device_id") or "").strip()
+        fingerprint = str(body.get("device_fingerprint") or "").strip()
+        raw_all = body.get("all")
+        clear_all = raw_all is True or str(raw_all or "").strip().lower() in {"1", "true", "yes", "on"}
+        enabled = _trusted_sessions_enabled(config)
+        if not enabled:
+            cleared_count = 0
+            scope = "disabled"
+        elif clear_all:
+            cleared_count = store.clear_user(user_id=uid)
+            scope = "user"
+        elif dev or fingerprint:
+            cleared_count = 1 if store.clear(
+                user_id=uid, session_id=sid, device_id=dev, device_fingerprint=fingerprint
+            ) else 0
+            scope = "device"
+        else:
+            cleared_count = store.clear_session(user_id=uid, session_id=sid)
+            scope = "session"
+        if cleared_count:
+            bus.publish(
+                "trusted_session_cleared",
+                {"user_id": uid, "session_id": sid, "device_id": dev, "scope": scope, "ts_ms": now_ms()},
+            )
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "cleared": cleared_count > 0,
+            "cleared_count": cleared_count,
+            "scope": scope,
+            "user_id": uid,
+            "session_id": sid,
+            "device_id": dev,
+            "device_fingerprint": fingerprint,
+            "server_time_ms": store.now_ms(),
+        }
 
     @app.post("/voiceprints/enroll")
     async def voiceprints_enroll(
@@ -2390,14 +4163,18 @@ document.querySelector('#mic').onclick = async () => {
         if expected_enroll:
             if not enrollment_token or not hmac.compare_digest(str(enrollment_token), str(expected_enroll)):
                 raise HTTPException(status_code=401, detail="Invalid or missing enrollment token.")
-        enroll_dir = Path(config.paths.capture_dir or (Path(config.paths.artifacts_dir) / "captures")) / "voiceprint_enroll"
+        enroll_dir = _capture_root(config) / "voiceprint_enroll"
         enroll_dir.mkdir(parents=True, exist_ok=True)
-        suffix = _safe_upload_suffix(audio, default=".webm")
-        src_path = enroll_dir / f"{uuid.uuid4().hex}{suffix}"
-        src_path.write_bytes(await audio.read())
+        dest = upload_dest_path(enroll_dir, uuid.uuid4().hex, audio, default_suffix=".webm")
+        src_path = dest
         wav_path = src_path
         try:
-            wav_path = _ensure_wav_for_processing(src_path)
+            await stream_upload_to_path(audio, dest, VOICEPRINT_AUDIO_POLICY, default_suffix=".webm")
+            wav_path = _ensure_wav_for_processing(config, src_path)
+            # Enrollment itself enforces duration; decoding first lets an
+            # unreadable upload fail as a 422 instead of a 500 from ffmpeg.
+            samples, sr = read_wav(str(wav_path))
+            enforce_audio_duration(VOICEPRINT_AUDIO_POLICY, samples, sr)
             result = enroll_from_files(
                 config,
                 user_id,
@@ -2406,9 +4183,18 @@ document.querySelector('#mic').onclick = async () => {
                 source="ui_voice_enroll" if not force else "ui_force_voice_enroll",
                 device_id=device_id.strip() or None,
             )
+        except HTTPException:
+            _cleanup_paths(src_path, wav_path)
+            raise
         except EnrollmentError as exc:
+            _cleanup_paths(src_path, wav_path)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AudioConversionError as exc:
+            _cleanup_paths(src_path, wav_path)
+            logger.warning("voiceprint enroll upload could not be decoded: %s", exc.stderr or exc)
+            raise HTTPException(status_code=422, detail=f"Unreadable audio: {exc}") from exc
         except Exception as exc:
+            _cleanup_paths(src_path, wav_path)
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         if wav_path != src_path:
             _cleanup_paths(src_path)
@@ -2422,7 +4208,7 @@ document.querySelector('#mic').onclick = async () => {
             "ts_ms": now_ms(),
             **result,
         }
-        payload["neo4j_logged"] = _log_voice_ui_event_to_neo4j("voiceprint_enrolled", payload)
+        payload["neo4j_logged"] = await _log_voice_ui_event_to_neo4j("voiceprint_enrolled", payload)
         bus.publish("ui_voiceprint_enrolled", payload)
         return {"ok": True, **payload}
 
@@ -2498,31 +4284,42 @@ document.querySelector('#mic').onclick = async () => {
         client_capture_id: str = Form(default=""),
     ) -> dict[str, Any]:
         capture_id = (client_capture_id.strip() if client_capture_id and client_capture_id.strip() else uuid.uuid4().hex)
-        captures_dir = Path(config.paths.capture_dir or (Path(config.paths.artifacts_dir) / "captures"))
+        captures_dir = _capture_root(config)
         captures_dir.mkdir(parents=True, exist_ok=True)
         content_type = audio.content_type if audio else "text/plain"
         audio_path = ""
         byte_count = 0
         if audio is not None:
-            suffix = _safe_upload_suffix(audio, default=".webm")
-            audio_file = captures_dir / f"{capture_id}{suffix}"
-            data = await audio.read()
-            audio_file.write_bytes(data)
-            audio_path = str(audio_file)
-            byte_count = len(data)
+            dest = upload_dest_path(captures_dir, capture_id, audio, default_suffix=".webm")
+            byte_count = await stream_upload_to_path(audio, dest, CAPTURE_AUDIO_POLICY, default_suffix=".webm")
+            audio_path = str(dest)
         transcript_text = " ".join(transcript.strip().split())
         transcribed_via = None
         if not transcript_text and audio is not None and audio_path:
+            # The ffmpeg intermediate is a temp file: it is removed on every
+            # exit path — failed decode, duration rejection, or a transcription
+            # error. Only the stored capture itself survives.
+            wav_path = Path(audio_path)
             try:
-                wav_path = _ensure_wav_for_processing(Path(audio_path))
+                wav_path = _ensure_wav_for_processing(config, Path(audio_path))
                 samples, sr = read_wav(str(wav_path))
+                # Capture transcription is best-effort, so an over-long clip is
+                # skipped rather than rejected — but never silently: the limit
+                # is what keeps a 500 MB "memo" from stalling the request.
+                enforce_audio_duration(CAPTURE_AUDIO_POLICY, samples, sr)
                 text = await asyncio.to_thread(refine_transcript, samples, sr, config.stt)
                 text = " ".join((text or "").strip().split())
                 if text and text.lower() != "hello world":
                     transcript_text = text
                     transcribed_via = "faster_whisper"
             except Exception as exc:  # transcription is best-effort; never block the capture
-                logger.warning("capture transcription skipped: %s", exc)
+                # AudioConversionError.stderr is already sanitized, so the decode
+                # cause survives into the debug log instead of a bare message.
+                detail = exc.stderr if isinstance(exc, AudioConversionError) and exc.stderr else exc
+                logger.warning("capture transcription skipped: %s", detail)
+            finally:
+                if wav_path != Path(audio_path):
+                    _cleanup_paths(wav_path)
         detected = _detect_intent(transcript_text) if transcript_text else None
         context = _capture_context(
             request,
@@ -2537,9 +4334,17 @@ document.querySelector('#mic').onclick = async () => {
         )
         graph_saved = False
         graph_error = None
+        # True only when the outbox really holds the capture. A queued write and a
+        # lost write look identical from the graph's point of view, so the response
+        # has to be told apart from the enqueue's own verdict, not from "we tried".
+        graph_pending = False
         if config.neo4j.password:
             try:
-                save_capture_to_neo4j(
+                # Off the event loop: the write is bounded by the policy's request
+                # ceiling, and running it inline here stalled every other request
+                # for as long as the graph took to answer.
+                await asyncio.to_thread(
+                    save_capture_to_neo4j,
                     config.neo4j.uri,
                     config.neo4j.user,
                     config.neo4j.password,
@@ -2555,11 +4360,13 @@ document.querySelector('#mic').onclick = async () => {
                 )
                 graph_saved = True
             except RuntimeError as exc:
+                # Includes GraphWriteTimeout: a write that lost the race with the
+                # ceiling is a write that did not happen.
                 graph_error = str(exc)
-                _enqueue_capture_outbox(capture_id, user_id, transcript_text, audio_path, content_type, duration_ms, context)
+                graph_pending = _enqueue_capture_outbox(capture_id, user_id, transcript_text, audio_path, content_type, duration_ms, context)
             except Exception as exc:
                 graph_error = f"{type(exc).__name__}: {exc}"
-                _enqueue_capture_outbox(capture_id, user_id, transcript_text, audio_path, content_type, duration_ms, context)
+                graph_pending = _enqueue_capture_outbox(capture_id, user_id, transcript_text, audio_path, content_type, duration_ms, context)
         payload = {
             "capture_id": capture_id,
             "session_id": session_id,
@@ -2580,8 +4387,16 @@ document.querySelector('#mic').onclick = async () => {
                 "lng": context.get("location_lng"),
                 "accuracy_m": context.get("location_accuracy_m"),
             },
-            "graph_saved": graph_saved,
-            "graph_error": graph_error,
+            # One contract for every graph write a client can observe: `graph_saved`
+            # for the badge, `graph_pending` for "this will be retried",
+            # `graph_state` for the value to switch on. `graph_saved: true` now
+            # means the graph committed the write, not merely that we sent it.
+            **graph_save_signal(
+                saved=graph_saved,
+                error=graph_error,
+                queued=graph_pending,
+                configured=bool(config.neo4j.password),
+            ),
             "ts_ms": now_ms(),
         }
         bus.publish("mobile_capture_saved", payload)
@@ -2621,12 +4436,11 @@ document.querySelector('#mic').onclick = async () => {
     ) -> dict[str, Any]:
         _require_owner_override(config, user_id, admin_key)
         capture_id = uuid.uuid4().hex
-        override_dir = Path(config.paths.capture_dir or (Path(config.paths.artifacts_dir) / "captures")) / "voiceprint_override"
+        override_dir = _capture_root(config) / "voiceprint_override"
         override_dir.mkdir(parents=True, exist_ok=True)
-        suffix = _safe_upload_suffix(audio, default=".wav")
-        audio_file = override_dir / f"{capture_id}{suffix}"
-        data = await audio.read()
-        audio_file.write_bytes(data)
+        audio_file = upload_dest_path(override_dir, capture_id, audio, default_suffix=".wav")
+        byte_count = await stream_upload_to_path(audio, audio_file, VOICEPRINT_AUDIO_POLICY, default_suffix=".wav")
+        wav_path = audio_file
         detected = _detect_intent(transcript) if transcript.strip() else None
         context = _capture_context(
             request,
@@ -2640,25 +4454,37 @@ document.querySelector('#mic').onclick = async () => {
             detected=detected,
         )
         try:
+            wav_path = _ensure_wav_for_processing(config, audio_file)
+            samples, sr = read_wav(str(wav_path))
+            enforce_audio_duration(VOICEPRINT_AUDIO_POLICY, samples, sr)
             result = enroll_from_files(
                 config,
                 user_id,
-                [str(audio_file)],
+                [str(wav_path)],
                 append=True,
                 source="ui_owner_override",
                 min_seconds=config.auth.owner_append_min_seconds,
                 max_seconds=config.auth.owner_append_max_seconds,
             )
+        except HTTPException:
+            _cleanup_paths(audio_file, wav_path)
+            raise
         except EnrollmentError as exc:
+            _cleanup_paths(audio_file, wav_path)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AudioConversionError as exc:
+            _cleanup_paths(audio_file, wav_path)
+            logger.warning("owner-override upload could not be decoded: %s", exc.stderr or exc)
+            raise HTTPException(status_code=422, detail=f"Unreadable audio: {exc}") from exc
         except Exception as exc:
+            _cleanup_paths(audio_file, wav_path)
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         payload = {
             "session_id": session_id,
             "user_id": user_id,
             "capture_id": capture_id,
-            "audio_path": str(audio_file),
-            "bytes": len(data),
+            "audio_path": str(wav_path),
+            "bytes": byte_count,
             "content_type": audio.content_type,
             "device_id": context.get("device_id"),
             "device_fingerprint": context.get("device_fingerprint"),
@@ -2805,93 +4631,318 @@ document.querySelector('#mic').onclick = async () => {
         audio: UploadFile | None = File(default=None),
         summarize: bool = Form(default=True),
         max_speakers: int | None = Form(default=None),
-    ) -> dict[str, Any]:
+    ) -> Any:
+        """Queue a meeting upload for bounded background processing.
+
+        The payload is streamed to disk under the shared upload policy *before*
+        the task is created, so a rejected upload never leaves a task row and
+        never has to fit in memory. The returned ``task_id`` is durable: the UI
+        can poll ``/meeting/status/{task_id}`` after a refresh, including across
+        a server restart.
+
+        P1.2 admission control: meeting processing is the expensive job on this
+        box, so the worker queue is bounded in both depth and width. A full queue
+        is shed with 429 + ``Retry-After`` — checked once before the body is
+        copied (nothing is staged for a request that will be refused) and again
+        after, because a 500 MB upload can take long enough for the queue to fill
+        behind it. Neither path creates a task row or keeps the staged bytes.
+        """
         if audio is None:
             raise HTTPException(status_code=400, detail="audio file is required")
+        # Fail fast: the file is about to be parsed by the framework and copied
+        # into the staging directory, and a saturated queue cannot run it.
+        if meeting_queue.saturated():
+            snapshot = meeting_queue.snapshot()
+            meeting_queue.record_shed()
+            logger.info("meeting upload rejected: worker queue saturated (%s)", snapshot)
+            return _meeting_queue_full_response(snapshot)
         task_id = uuid.uuid4().hex
-        meeting_tasks.create(task_id)
-        data = await audio.read()
-        asyncio.create_task(
-            _process_meeting_background(
-                config, bus, meeting_tasks, manager, intent_provider,
-                task_id, data, summarize, max_speakers,
-            )
+        staged = upload_dest_path(
+            _tmp_dir(config), f"meeting_{task_id}_upload", audio, default_suffix=".webm"
         )
-        return {"ok": True, "task_id": task_id}
+        # Checked on the staged path after the shared policy, so a bad file still
+        # gets its own 4xx: with conversion disabled a container upload cannot be
+        # decoded, and saying so here beats queueing a task that fails later.
+        await stream_upload_to_path(audio, staged, MEETING_AUDIO_POLICY, default_suffix=".webm")
+        if staged.suffix.lower() != ".wav":
+            try:
+                _require_audio_conversion(config)
+            except HTTPException:
+                _cleanup_paths(staged)
+                raise
+
+        def _job() -> Coroutine[Any, Any, None]:
+            return _process_meeting_background(
+                config, bus, meeting_tasks, manager, intent_provider,
+                task_id, staged, summarize, max_speakers,
+            )
+
+        try:
+            state = meeting_queue.submit(task_id, _job)
+        except MeetingQueueFull as exc:
+            # Saturated while this upload was streaming in: drop the staged bytes
+            # and refuse the request. No task row is created, because a task
+            # nobody will ever run is exactly the "eternal processing" state the
+            # durability work removed.
+            _cleanup_paths(staged)
+            logger.info("meeting %s rejected after upload: worker queue saturated", task_id)
+            return _meeting_queue_full_response(exc.snapshot)
+        except Exception as exc:  # pragma: no cover - only if the loop refuses work
+            _cleanup_paths(staged)
+            logger.exception("could not schedule meeting task %s", task_id)
+            raise HTTPException(status_code=503, detail="Could not queue meeting processing") from exc
+        # Admitted first, recorded second: the slot is already held, so the row
+        # cannot be pruned as "not active" and the worker cannot outrun its own
+        # record (`update` upserts, so even that would be safe).
+        meeting_tasks.create(task_id, input_path=str(staged))
+        return {
+            "ok": True,
+            "task_id": task_id,
+            # The durable record starts as `queued`; `state` says whether a worker
+            # slot was free or the job is waiting for one.
+            "status": "queued",
+            "state": state,
+            "status_url": f"/meeting/status/{task_id}",
+            "queue": {
+                "max_concurrency": meeting_queue.max_concurrency,
+                "max_queue": meeting_queue.max_queue,
+                "in_flight": meeting_queue.snapshot()["in_flight"],
+            },
+        }
 
     @app.get("/meeting/status/{task_id}")
     async def meeting_status(task_id: str) -> dict[str, Any]:
         t = meeting_tasks.get(task_id)
         if t is None:
-            raise HTTPException(status_code=404, detail="Task not found")
+            raise HTTPException(status_code=404, detail="Task not found or expired")
         return t
+
+    @app.post("/meeting/cancel")
+    async def meeting_cancel(payload: MeetingCancelRequest) -> Any:
+        """Cancel a queued or running meeting job.
+
+        Shape: ``POST /meeting/cancel`` with ``{"task_id": "..."}``, matching the
+        other action-style meeting routes (``POST /meeting/process``,
+        ``POST /graph/outbox/replay``). It is not ``DELETE /meeting/status/{id}``:
+        cancelling does not delete the record — the task row is what carries the
+        outcome back to a reloaded browser, and deleting it would turn a settled
+        task into a 404 the UI cannot explain.
+
+        Status codes:
+
+        * **200** — accepted and already settled: the task was still queued, so it
+          was dropped from the waiting room, its staged upload deleted, and the
+          record moved to terminal state before this answer was written.
+        * **202** — accepted and *not yet* settled. A running pipeline stops at
+          its next checkpoint; a task owned by another worker process will stop
+          when that process reaches one. This answer means "asked", never
+          "stopped" — the record in the body still says ``processing``.
+        * **404** — no live task with that id (never existed, or aged out of the
+          TTL). Nothing was written, released or deleted.
+        * **409** — the task is already terminal, so there is nothing to cancel.
+          The settled record rides along, so a client can settle its panel from
+          this response instead of guessing.
+        * **429** — the shared rate limiter's envelope, same as every other POST.
+
+        Honesty about the boundary: a stage already running inside
+        ``asyncio.to_thread`` is *not* interrupted — Python cannot interrupt a
+        thread. The flag is durable, so it is honoured at the next checkpoint (one
+        segment of transcription, or the next stage boundary) rather than instantly.
+        A stage that had already written to the graph is not rolled back.
+        """
+        task_id = str(payload.task_id or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=400, detail="task_id is required")
+        # Marked first: the flag is what stops the pipeline wherever it actually is,
+        # including in a sibling worker process that owns this task and has never
+        # heard of the queue object in this process.
+        record, requested_now = meeting_tasks.request_cancel(task_id)
+        if record is None:
+            return _meeting_cancel_response(
+                404,
+                task_id,
+                ok=False,
+                error=MEETING_CANCEL_UNKNOWN,
+                detail=f"no live meeting task {task_id}: it never existed or has expired",
+            )
+        if record["status"] not in MEETING_ACTIVE_STATUSES:
+            return _meeting_cancel_response(
+                409,
+                task_id,
+                ok=False,
+                error=MEETING_CANCEL_NOT_CANCELLABLE,
+                detail=f"meeting task is already {record['status']}; nothing to cancel",
+                record=record,
+            )
+        if not requested_now:
+            # A second cancel (double click, a retry, two tabs). Idempotent rather
+            # than an error: the outcome the caller wants — this task stops — is
+            # already on its way, so 202 with the record, not a 409.
+            return _meeting_cancel_response(
+                202,
+                task_id,
+                ok=True,
+                cancelled=True,
+                detail="cancel already requested for this meeting",
+                record=record,
+            )
+
+        outcome = meeting_queue.cancel(task_id)
+        if outcome == "queued":
+            # Dropped from the waiting room: it never held a worker slot, so the
+            # queue depth is the only thing that changes. Settle it here and now —
+            # nothing else will ever run for this id — and the staged upload goes
+            # with it, inside this server's own staging root.
+            settled = meeting_tasks.settle_cancelled(task_id)
+            _publish_meeting_cancelled(bus, task_id, settled)
+            logger.info("meeting %s cancelled while queued; dropped from the waiting room", task_id)
+            return _meeting_cancel_response(
+                200,
+                task_id,
+                ok=True,
+                cancelled=True,
+                detail="queued meeting dropped and its staged upload deleted",
+                record=settled or record,
+                settled=True,
+            )
+        if outcome == "running":
+            logger.info("meeting %s cancel requested; stopping at the next checkpoint", task_id)
+            return _meeting_cancel_response(
+                202,
+                task_id,
+                ok=True,
+                cancelled=True,
+                detail=(
+                    "cancel recorded; the pipeline stops at its next checkpoint "
+                    "(a stage already running in a worker thread finishes first)"
+                ),
+                record=record,
+            )
+        # Foreign: an active record this process does not own (another worker, or a
+        # stale row that startup recovery has not reached). The flag is durable, so
+        # the owning process stops at its next checkpoint; nothing is released here,
+        # because releasing would free a slot this process did not take.
+        logger.info("meeting %s cancel recorded by a non-owner process", task_id)
+        return _meeting_cancel_response(
+            202,
+            task_id,
+            ok=True,
+            cancelled=True,
+            detail=(
+                "cancel recorded durably; the process running this meeting stops "
+                "at its next checkpoint"
+            ),
+            record=record,
+        )
+
+    @app.get("/meeting/tasks")
+    async def meeting_tasks_summary() -> dict[str, Any]:
+        """Retention + admission view: how many records are live/active/expired,
+        and how full the bounded worker queue is right now."""
+        return {**meeting_tasks.summary(), "queue": meeting_queue.snapshot()}
 
     @app.get("/meeting/history")
     async def meeting_history(limit: int = 20) -> dict[str, Any]:
         if not config.neo4j.password:
-            return {"meetings": [], "error": "Neo4j not configured"}
-        try:
-            from neo4j import GraphDatabase
-            driver = GraphDatabase.driver(config.neo4j.uri, auth=(config.neo4j.user, config.neo4j.password))
-            meetings = []
-            with driver.session(database=config.neo4j.database) as sess:
-                result = sess.run(
-                    "MATCH (m:Meeting) "
-                    "OPTIONAL MATCH (m)-[:HAS_SEGMENT]->(seg:MeetingSegment) "
-                    "WITH m, count(seg) AS seg_count "
-                    "RETURN m.id AS id, m.duration_s AS duration_s, m.num_speakers AS num_speakers, "
-                    "m.transcript AS transcript, m.summary AS summary, m.created_at AS created_at, seg_count "
-                    "ORDER BY m.created_at DESC LIMIT $limit",
-                    limit=limit,
-                )
-                for rec in result:
-                    meetings.append({
-                        "id": rec["id"],
-                        "duration_s": rec.get("duration_s"),
-                        "num_speakers": rec.get("num_speakers"),
-                        "transcript": (rec.get("transcript") or "")[:200],
-                        "has_summary": bool(rec.get("summary")),
-                        "segment_count": rec.get("seg_count", 0),
-                        "created_at": str(rec.get("created_at") or ""),
-                    })
-            driver.close()
-            return {"meetings": meetings}
-        except Exception as exc:
-            return {"meetings": [], "error": f"{type(exc).__name__}: {exc}"}
+            return {"meetings": [], "error": "Neo4j not configured", "graph_read_state": "not_configured"}
+        policy = _graph_policy()
+
+        def fetch_meetings() -> list[dict[str, Any]]:
+            driver = graph_driver(config.neo4j.uri, config.neo4j.user, config.neo4j.password, policy=policy)
+            try:
+                meetings: list[dict[str, Any]] = []
+                with driver.session(database=config.neo4j.database) as sess:
+                    result = sess.run(
+                        graph_query(
+                            "MATCH (m:Meeting) "
+                            "OPTIONAL MATCH (m)-[:HAS_SEGMENT]->(seg:MeetingSegment) "
+                            "WITH m, count(seg) AS seg_count "
+                            "RETURN m.id AS id, m.duration_s AS duration_s, m.num_speakers AS num_speakers, "
+                            "m.transcript AS transcript, m.summary AS summary, m.created_at AS created_at, seg_count "
+                            "ORDER BY m.created_at DESC LIMIT $limit",
+                            policy=policy,
+                        ),
+                        limit=limit,
+                    )
+                    for rec in result:
+                        meetings.append({
+                            "id": rec["id"],
+                            "duration_s": rec.get("duration_s"),
+                            "num_speakers": rec.get("num_speakers"),
+                            "transcript": (rec.get("transcript") or "")[:200],
+                            "has_summary": bool(rec.get("summary")),
+                            "segment_count": rec.get("seg_count", 0),
+                            "created_at": str(rec.get("created_at") or ""),
+                        })
+                    # Consume explicitly: iterating a live result leaves a tail the
+                    # driver would only drain — error-swallowing — at session close.
+                    result.consume()
+                return meetings
+            finally:
+                driver.close()
+
+        outcome = await asyncio.to_thread(
+            guarded_graph_call,
+            _graph_endpoint("read"),
+            fetch_meetings,
+            policy=policy,
+            label="meeting history",
+        )
+        if not outcome.ok:
+            return {"meetings": [], "error": outcome.error, "graph_read_state": outcome.status}
+        return {"meetings": outcome.value or [], "graph_read_state": outcome.status}
 
     @app.get("/meeting/history/{meeting_id}")
     async def meeting_detail(meeting_id: str) -> dict[str, Any]:
         if not config.neo4j.password:
-            return {"error": "Neo4j not configured"}
-        try:
-            from neo4j import GraphDatabase
-            driver = GraphDatabase.driver(config.neo4j.uri, auth=(config.neo4j.user, config.neo4j.password))
-            with driver.session(database=config.neo4j.database) as sess:
-                result = sess.run(
-                    "MATCH (m:Meeting {id: $id}) "
-                    "OPTIONAL MATCH (m)-[:HAS_SEGMENT]->(seg:MeetingSegment) "
-                    "WITH m, seg ORDER BY seg.segment_idx "
-                    "RETURN m.id AS id, m.duration_s AS duration_s, m.num_speakers AS num_speakers, "
-                    "m.transcript AS transcript, m.summary AS summary, m.created_at AS created_at, "
-                    "collect({idx: seg.segment_idx, start: seg.start_s, end: seg.end_s, "
-                    "speaker: seg.speaker, transcript: seg.transcript, confidence: seg.confidence}) AS segments",
-                    id=meeting_id,
-                )
-                rec = result.single()
-                if not rec:
-                    return {"error": "Meeting not found"}
+            return {"error": "Neo4j not configured", "graph_read_state": "not_configured"}
+        policy = _graph_policy()
+
+        def fetch_meeting() -> Any:
+            driver = graph_driver(config.neo4j.uri, config.neo4j.user, config.neo4j.password, policy=policy)
+            try:
+                with driver.session(database=config.neo4j.database) as sess:
+                    result = sess.run(
+                        graph_query(
+                            "MATCH (m:Meeting {id: $id}) "
+                            "OPTIONAL MATCH (m)-[:HAS_SEGMENT]->(seg:MeetingSegment) "
+                            "WITH m, seg ORDER BY seg.segment_idx "
+                            "RETURN m.id AS id, m.duration_s AS duration_s, m.num_speakers AS num_speakers, "
+                            "m.transcript AS transcript, m.summary AS summary, m.created_at AS created_at, "
+                            "collect({idx: seg.segment_idx, start: seg.start_s, end: seg.end_s, "
+                            "speaker: seg.speaker, transcript: seg.transcript, confidence: seg.confidence}) AS segments",
+                            policy=policy,
+                        ),
+                        id=meeting_id,
+                    )
+                    rec = result.single()
+                    result.consume()
+                    return rec
+            finally:
                 driver.close()
-                return {
-                    "id": rec["id"],
-                    "duration_s": rec.get("duration_s"),
-                    "num_speakers": rec.get("num_speakers"),
-                    "transcript": rec.get("transcript") or "",
-                    "summary": rec.get("summary"),
-                    "created_at": str(rec.get("created_at") or ""),
-                    "segments": [s for s in (rec.get("segments") or []) if s.get("idx") is not None],
-                }
-        except Exception as exc:
-            return {"error": f"{type(exc).__name__}: {exc}"}
+
+        outcome = await asyncio.to_thread(
+            guarded_graph_call,
+            _graph_endpoint("read"),
+            fetch_meeting,
+            policy=policy,
+            label=f"meeting detail {meeting_id}",
+        )
+        if not outcome.ok:
+            return {"error": outcome.error, "graph_read_state": outcome.status}
+        rec = outcome.value
+        if not rec:
+            return {"error": "Meeting not found", "graph_read_state": outcome.status}
+        return {
+            "id": rec["id"],
+            "duration_s": rec.get("duration_s"),
+            "num_speakers": rec.get("num_speakers"),
+            "transcript": rec.get("transcript") or "",
+            "summary": rec.get("summary"),
+            "created_at": str(rec.get("created_at") or ""),
+            "segments": [s for s in (rec.get("segments") or []) if s.get("idx") is not None],
+            "graph_read_state": outcome.status,
+        }
 
     @app.get("/voiceprints/status")
     async def voiceprints_status() -> dict[str, Any]:
@@ -2939,15 +4990,37 @@ document.querySelector('#mic').onclick = async () => {
         require_session(request)
         if not config.neo4j.password:
             raise HTTPException(status_code=400, detail="Neo4j not configured")
-        from neo4j import GraphDatabase
-        try:
-            driver = GraphDatabase.driver(config.neo4j.uri, auth=(config.neo4j.user, config.neo4j.password))
-            with driver.session(database=config.neo4j.database) as sess:
-                sess.run("MATCH (m:Meeting {id: $id})-[:HAS_SEGMENT]->(seg:MeetingSegment) DETACH DELETE seg, m", id=meeting_id)
-            driver.close()
-            return {"ok": True, "meeting_id": meeting_id}
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
+        policy = _graph_policy()
+
+        def delete_meeting() -> None:
+            driver = graph_driver(config.neo4j.uri, config.neo4j.user, config.neo4j.password, policy=policy)
+            try:
+                with driver.session(database=config.neo4j.database) as sess:
+                    # ``consume()`` is what makes ``ok: True`` true: without it the
+                    # DETACH DELETE's own failure only surfaces in the best-effort
+                    # drain inside ``Session.close()``, which swallows its errors —
+                    # so a delete that never happened would be reported as done.
+                    sess.run(
+                        graph_query(
+                            "MATCH (m:Meeting {id: $id})-[:HAS_SEGMENT]->(seg:MeetingSegment) "
+                            "DETACH DELETE seg, m",
+                            policy=policy,
+                        ),
+                        id=meeting_id,
+                    ).consume()
+            finally:
+                driver.close()
+
+        outcome = await asyncio.to_thread(
+            guarded_graph_call,
+            _graph_endpoint("write"),
+            delete_meeting,
+            policy=policy,
+            label=f"meeting delete {meeting_id}",
+        )
+        if not outcome.ok:
+            raise HTTPException(status_code=500, detail=outcome.error or "graph delete failed")
+        return {"ok": True, "meeting_id": meeting_id, **graph_save_signal(saved=True)}
 
     dispatch_history: list = []
 
@@ -3055,6 +5128,125 @@ document.querySelector('#mic').onclick = async () => {
         result["status"] = app.state.supervisor.status()
         return result
 
+    @app.websocket("/meeting/ws/{task_id}")
+    async def meeting_ws(websocket: WebSocket, task_id: str) -> None:
+        """Streams live progress + speaker segments for one meeting task.
+
+        Frame shape is the standard ``{"id", "type", "payload"}`` EventBus
+        envelope (``event_to_dict``). Streamed types:
+
+        * ``meeting_progress`` — step/pct updates (same payloads that
+          ``GET /meeting/status/{task_id}`` polls, so polling still works).
+        * ``meeting_speakers`` — speaker labels right after diarization/ID.
+        * ``meeting_segment`` — one frame per segment as it is transcribed.
+        * ``ping`` — idle keepalive so dead clients are reaped.
+
+        Already-published events for this task_id are replayed first, so a late
+        client still sees the current state; the stream ends on a terminal step
+        ("done"/"error"). Polling ``/meeting/status/{task_id}`` remains the
+        supported way to fetch the final result payload.
+
+        A client that attaches to a task which is *already* settled — the usual
+        case after a browser refresh, or after startup recovery marked an
+        in-flight task ``interrupted`` — is answered from the durable record and
+        disconnected immediately, instead of waiting on an event bus that will
+        never publish again. An unknown id is not assumed to be finished: the
+        store never prunes a live row, so the event stream stays authoritative
+        and the client's polling fallback reports the 404.
+        """
+        await websocket.accept()
+        record = meeting_tasks.get(task_id)
+        if record is not None and record.get("status") not in MEETING_ACTIVE_STATUSES:
+            await websocket.send_text(json.dumps(_meeting_terminal_frame(task_id, record)))
+            await websocket.close()
+            return
+        queue = bus.subscribe()
+        try:
+            last_id = 0
+            terminal = False
+            for event in bus.snapshot():
+                if event.type in MEETING_WS_EVENT_TYPES and event.payload.get("task_id") == task_id:
+                    await websocket.send_text(json.dumps(event_to_dict(event)))
+                    if _is_meeting_terminal(event):
+                        terminal = True
+                if event.id > last_id:
+                    last_id = event.id
+            if terminal:
+                await websocket.close()
+                return
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=MEETING_WS_KEEPALIVE_S)
+                except TimeoutError:
+                    # No progress for a while: emit a keepalive frame. This also
+                    # surfaces WebSocketDisconnect for clients that went away.
+                    await websocket.send_text(json.dumps({"id": None, "type": "ping", "payload": {"task_id": task_id}}))
+                    continue
+                if event.id <= last_id or event.type not in MEETING_WS_EVENT_TYPES:
+                    continue
+                if event.payload.get("task_id") != task_id:
+                    continue
+                last_id = event.id
+                await websocket.send_text(json.dumps(event_to_dict(event)))
+                if _is_meeting_terminal(event):
+                    break
+            await websocket.close()
+        except WebSocketDisconnect:
+            return
+        finally:
+            bus.unsubscribe(queue)
+
+    @app.websocket("/meeting/live-diarize")
+    async def meeting_live_diarize(websocket: WebSocket) -> None:
+        """Live diarization over WebSocket (real-time speaker tracking).
+
+        Client sends binary PCM16 mono 16 kHz chunks and a text frame
+        ``{"type": "finish"}`` to end. Server replies with one JSON frame per
+        emitted speaker segment: ``{"type": "segment", "payload": {...}}`` where
+        payload is ``{start, end, speaker, speaker_label, confidence}``, then a
+        final ``{"type": "done", "payload": {"segments": [...]}}``.
+
+        Heavy models are lazy-loaded per connection. Tests (and embedders) can
+        inject a factory via ``app.state.live_diarizer_factory(config)``.
+
+        Total received bytes are capped at ``LIVE_DIARIZE_MAX_BYTES`` so one
+        connection cannot stream an unbounded buffer into the diarizer.
+        """
+        from ..auth.live_diarization import LiveDiarizer
+
+        factory = getattr(app.state, "live_diarizer_factory", None)
+        diarizer = factory(config) if factory is not None else LiveDiarizer(sample_rate=16000)
+        await websocket.accept()
+        emitted: list[dict] = []
+        received = 0
+        try:
+            while True:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    return
+                if message.get("bytes") is not None:
+                    received += len(message["bytes"])
+                    if received > LIVE_DIARIZE_MAX_BYTES:
+                        await websocket.close(code=WS_CLOSE_TOO_BIG)
+                        return
+                    for seg in diarizer.accept(message["bytes"]):
+                        emitted.append(seg)
+                        await websocket.send_text(json.dumps({"type": "segment", "payload": seg}))
+                elif message.get("text"):
+                    try:
+                        data = json.loads(message["text"])
+                    except json.JSONDecodeError:
+                        data = {}
+                    if data.get("type") == "finish":
+                        for seg in diarizer.finish():
+                            emitted.append(seg)
+                            await websocket.send_text(json.dumps({"type": "segment", "payload": seg}))
+                        await websocket.send_text(json.dumps({"type": "done", "payload": {"segments": emitted}}))
+                        break
+            await websocket.close()
+        except WebSocketDisconnect:
+            return
+
     @app.websocket("/events")
     async def events_ws(websocket: WebSocket) -> None:
         await websocket.accept()
@@ -3072,7 +5264,16 @@ document.querySelector('#mic').onclick = async () => {
 
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
+        """Native / hermes-overlay session socket.
+
+        Audio arrives as base64 PCM frames inside ``audio_chunk`` messages
+        rather than as a multipart upload, so the shared policy does not apply
+        verbatim; the per-connection audio budget does. A client that streams
+        past ``WS_AUDIO_MAX_BYTES`` is closed with 1009 ("message too big")
+        instead of growing a session buffer without bound.
+        """
         await websocket.accept()
+        audio_bytes = 0
         try:
             while True:
                 message = await websocket.receive_text()
@@ -3091,6 +5292,14 @@ document.querySelector('#mic').onclick = async () => {
                     )
                 elif msg_type == "audio_chunk":
                     pcm = b64decode(payload["pcm_bytes"])
+                    audio_bytes += len(pcm)
+                    if audio_bytes > WS_AUDIO_MAX_BYTES:
+                        logger.warning(
+                            "ws session audio exceeded %d bytes; closing connection",
+                            WS_AUDIO_MAX_BYTES,
+                        )
+                        await websocket.close(code=WS_CLOSE_TOO_BIG)
+                        return
                     manager.handle_audio_chunk(
                         payload["session_id"],
                         pcm,

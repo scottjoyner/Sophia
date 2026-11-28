@@ -25,7 +25,11 @@ RUN python -m pip install --no-cache-dir --upgrade pip \
 VOLUME ["/data"]
 EXPOSE 8765
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8765/healthz || exit 1
+# /readyz gates container health: it proves the artifacts/registry DB/capture
+# dir are usable and the protocol + model config are valid, not just that
+# uvicorn answers. The 90s start-period covers model/sqlite cold starts.
+# Worker services that do not serve HTTP override this with healthcheck disable.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8765/readyz || exit 1
 
 CMD ["voice-agent", "serve", "--host", "0.0.0.0", "--port", "8765", "--config", "configs/container.yaml"]

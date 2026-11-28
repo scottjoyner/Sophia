@@ -30,7 +30,7 @@ def apply_security_headers(response: Response, *, headers: dict[str, str] | None
 def install_request_hardening(
     app: FastAPI,
     *,
-    skip_paths: Iterable[str] = ("/healthz",),
+    skip_paths: Iterable[str] = ("/healthz", "/readyz"),
     security_headers: dict[str, str] | None = None,
 ) -> None:
     """Install lightweight request hardening middleware.

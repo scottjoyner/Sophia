@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -10,6 +11,49 @@ from typing import Any, ClassVar
 import numpy as np
 
 from ..config import Neo4jConfig
+from .neo4j_write_policy import (
+    UNREACHABLE_CACHE_SECONDS,
+    GraphWritePolicy,
+    endpoint_unreachable,
+    graph_driver,
+    graph_query,
+    guarded_graph_call,
+    mark_endpoint_reachable,
+    mark_endpoint_unreachable,
+)
+
+# Database resolution is a network round trip, and the store is constructed per
+# request (``verify_audio_segment`` builds a registry every call). So the answer
+# is cached: a resolution confirmed by a live graph is kept for the process, and a
+# failed attempt is remembered for UNREACHABLE_CACHE_SECONDS so an outage is not
+# paid for again on the next verify.
+_DATABASE_CACHE_TTL_SECONDS = 3600.0
+_resolved_databases: dict[tuple[str, str, str | None], tuple[float, str | None]] = {}
+_resolved_lock = threading.Lock()
+
+
+def _cached_database(uri: str, user: str, database: str | None) -> str | None | bool:
+    """Cached ``SHOW DATABASES`` answer.
+
+    Returns the resolved database name, ``None`` when a recent attempt failed
+    (meaning "answer from config, do not touch the network"), or ``False`` when
+    there is no cached answer and the caller must query.
+    """
+    key = (uri, user, database)
+    with _resolved_lock:
+        cached = _resolved_databases.get(key)
+        if cached is None:
+            return False
+        seen_at, resolved = cached
+        ttl = _DATABASE_CACHE_TTL_SECONDS if resolved is not None else UNREACHABLE_CACHE_SECONDS
+        if time.monotonic() - seen_at >= ttl:
+            return False
+        return resolved
+
+
+def _remember_database(uri: str, user: str, database: str | None, resolved: str | None) -> None:
+    with _resolved_lock:
+        _resolved_databases[(uri, user, database)] = (time.monotonic(), resolved)
 
 
 @dataclass(slots=True)
@@ -49,7 +93,13 @@ def _neo4j_json(value: object) -> object:
     return value
 
 
-def link_global_speaker_by_label(session, user_id: str, embedding: Sequence[float]) -> dict[str, Any] | None:
+def link_global_speaker_by_label(
+    session,
+    user_id: str,
+    embedding: Sequence[float],
+    *,
+    policy: GraphWritePolicy | None = None,
+) -> dict[str, Any] | None:
     """Bridge a VoiceIdentity to a global ``GlobalSpeaker`` node whose display label
     matches the owner's user_id (case-insensitive). This links the trained owner
     voiceprint embedding onto the canonical global speaker so diarization/linkage
@@ -59,12 +109,15 @@ def link_global_speaker_by_label(session, user_id: str, embedding: Sequence[floa
     """
     try:
         row = session.run(
-            """
+            graph_query(
+                """
             MATCH (gs:GlobalSpeaker)
             WHERE toLower(gs.display_label) = toLower($user_id)
             RETURN gs.id AS id, gs.display_label AS display_label
             LIMIT 1
             """,
+                policy=policy,
+            ),
             user_id=user_id,
         ).single()
         global_id = row["id"] if row else None
@@ -79,18 +132,22 @@ def link_global_speaker_by_label(session, user_id: str, embedding: Sequence[floa
             global_label = user_id
             created = True
             session.run(
-                """
+                graph_query(
+                    """
                 MERGE (gs:GlobalSpeaker {id: $global_id})
                 SET gs.display_label = $display_label,
                     gs.is_owner_voiceprint = true,
                     gs.created_at = datetime()
                 """,
+                    policy=policy,
+                ),
                 global_id=global_id,
                 display_label=global_label,
-            )
+            ).consume()
         global_label = global_id
         session.run(
-            """
+            graph_query(
+                """
             MERGE (identity:VoiceIdentity {user_id: $user_id})
             MERGE (gs:GlobalSpeaker {id: $global_id})
               ON CREATE SET gs.display_label = $display_label, gs.created_at = datetime()
@@ -98,11 +155,13 @@ def link_global_speaker_by_label(session, user_id: str, embedding: Sequence[floa
             MERGE (identity)-[r:IS_GLOBAL_SPEAKER]->(gs)
             SET r.score = 1.0, r.method = 'label_match', r.linked_at = datetime()
             """,
+                policy=policy,
+            ),
             user_id=user_id,
             global_id=global_id,
             display_label=global_label,
             embedding=list(embedding),
-        )
+        ).consume()
         return {
             "global_speaker_id": global_id,
             "display_label": global_label,
@@ -118,47 +177,88 @@ class VoiceprintGraphStore:
     _schema_lock: ClassVar[threading.Lock] = threading.Lock()
     _schema_bootstrapped: ClassVar[set[tuple[str, str, str | None]]] = set()
 
-    def __init__(self, uri: str, user: str, password: str, database: str | None = None):
+    def __init__(
+        self,
+        uri: str,
+        user: str,
+        password: str,
+        database: str | None = None,
+        *,
+        policy: GraphWritePolicy | None = None,
+    ):
         self.uri = uri
         self.user = user
         self.password = password
+        self.policy = policy or GraphWritePolicy.from_config(Neo4jConfig())
+        # Construction is on the request path (``verify_audio_segment`` builds a
+        # registry every call), so the database probe and the schema bootstrap are
+        # both short-circuited and bounded rather than open-ended network waits.
+        self.resolve_error: str | None = None
         self.database = self._resolve_database(uri, user, password, database)
         self.schema_error: str | None = None
         self.ensure_schema()
 
-    @staticmethod
-    def _resolve_database(uri: str, user: str, password: str, database: str | None) -> str | None:
+    def _endpoint_key(self, kind: str) -> tuple[str, str, str, str | None]:
+        # ``database`` is not assigned yet when the resolution probe runs.
+        return (kind, self.uri, self.user, getattr(self, "database", None))
+
+    def _resolve_database(self, uri: str, user: str, password: str, database: str | None) -> str | None:
         """Pick a database that actually exists.
 
         The configured database (often the legacy default ``memory``) may not exist
         on a given deployment. Fall back to ``neo4j`` or the first non-system user
         database so the voiceprint graph works without manual tuning.
-        """
-        try:
-            from neo4j import GraphDatabase
 
-            driver = GraphDatabase.driver(uri, auth=(user, password))
+        Answers are cached (see ``_cached_database``) and the probe is bounded by
+        the write policy, so an unreachable graph costs at most the request ceiling
+        and then answers from config instead of stalling every verify.
+        """
+        cached = _cached_database(uri, user, database)
+        if cached is not False:
+            return database if cached is None else cached
+
+        def probe() -> list[str]:
+            driver = graph_driver(uri, user, password, policy=self.policy)
             try:
                 with driver.session() as session:
-                    names = [row["name"] for row in session.run("SHOW DATABASES YIELD name")]
-                if database in names:
-                    return database
-                if "neo4j" in names:
-                    return "neo4j"
-                user_dbs = [name for name in names if name not in {"system"}]
-                if user_dbs:
-                    return user_dbs[0]
+                    return [row["name"] for row in session.run(graph_query("SHOW DATABASES YIELD name", policy=self.policy))]
             finally:
                 driver.close()
-        except Exception:
-            pass
-        return database
+
+        outcome = guarded_graph_call(
+            # Keyed on the *configured* database: this probe is what decides the
+            # resolved one, and ``self.database`` does not exist yet.
+            ("read", uri, user, database),
+            probe,
+            policy=self.policy,
+            label="resolve database",
+        )
+        if not outcome.ok:
+            _remember_database(uri, user, database, None)
+            mark_endpoint_unreachable(("read", uri, user, database), outcome.error)
+            self.resolve_error = outcome.error
+            return database
+        names = list(outcome.value or [])
+        resolved = database
+        if names:
+            if database not in names:
+                user_dbs = [name for name in names if name not in {"system"}]
+                resolved = "neo4j" if "neo4j" in names else (user_dbs[0] if user_dbs else database)
+        _remember_database(uri, user, database, resolved)
+        mark_endpoint_reachable(("read", uri, user, database))
+        return resolved
 
     @classmethod
     def from_config(cls, config: Neo4jConfig | None) -> VoiceprintGraphStore | None:
         if not config or not config.password:
             return None
-        return cls(config.uri, config.user, config.password, config.database)
+        return cls(
+            config.uri,
+            config.user,
+            config.password,
+            config.database,
+            policy=GraphWritePolicy.from_config(config),
+        )
 
     @staticmethod
     def _group_key(user_id: str, device_id: str | None) -> str:
@@ -171,15 +271,48 @@ class VoiceprintGraphStore:
         return "device" if device_id else "identity"
 
     def _driver(self):
-        try:
-            from neo4j import GraphDatabase
-        except ImportError as exc:  # pragma: no cover - optional dependency
-            raise RuntimeError("neo4j driver not installed") from exc
-        return GraphDatabase.driver(self.uri, auth=(self.user, self.password))
+        return graph_driver(self.uri, self.user, self.password, policy=self.policy)
+
+    def _q(self, text: str) -> Any:
+        """Cypher with the enforced server-side transaction timeout attached.
+
+        Every write in this store goes through here so a runaway query is killed
+        by the database, not just abandoned client-side.
+        """
+        return graph_query(text, policy=self.policy)
+
+    def _run(self, kind: str, fn, *, label: str) -> Any:
+        """Bounded, short-circuited graph call. Raises on any non-``saved`` outcome.
+
+        Callers on the verify path already fall back to the local SQLite registry
+        when this raises, so the contract stays "graph or nothing".
+        """
+        from .neo4j_write_policy import GraphWriteTimeout
+
+        outcome = guarded_graph_call(
+            self._endpoint_key(kind),
+            fn,
+            policy=self.policy,
+            label=label,
+        )
+        if outcome.ok:
+            return outcome.value
+        if outcome.timed_out:
+            raise GraphWriteTimeout(outcome.error or "graph call timed out")
+        if outcome.exc is not None:
+            raise outcome.exc
+        raise RuntimeError(outcome.error or "graph call failed")
 
     def ensure_schema(self) -> None:
         bootstrap_key = (self.uri, self.user, self.database)
         if bootstrap_key in self._schema_bootstrapped:
+            return
+        # Skip the bootstrap entirely when this endpoint is already known to be
+        # unreachable: the store is built per request, so paying the ceiling here
+        # on every verify is exactly the stall this hardening removes.
+        known_down = endpoint_unreachable(("read", self.uri, self.user, self.database)) or self.resolve_error
+        if known_down:
+            self.schema_error = known_down
             return
         with self._schema_lock:
             if bootstrap_key in self._schema_bootstrapped:
@@ -219,11 +352,30 @@ class VoiceprintGraphStore:
                 ),
             ]
             driver = None
-            try:
+
+            def bootstrap() -> None:
+                nonlocal driver
                 driver = self._driver()
                 with driver.session(database=self.database) as session:
                     for _, query in queries:
-                        session.run(query).consume()
+                        session.run(graph_query(query, policy=self.policy)).consume()
+
+            try:
+                # Bounded like every other graph call: a hung bootstrap must not
+                # stall the request that happened to construct the store.
+                outcome = guarded_graph_call(
+                    self._endpoint_key("write"),
+                    bootstrap,
+                    policy=self.policy,
+                    label="ensure schema",
+                    # Consult the circuit (no point bootstrapping against a graph
+                    # that just failed) but never trip it: a bootstrap failure is
+                    # usually "this Neo4j cannot create that index", not "the graph
+                    # is down", and it must not shunt the capture write path.
+                    record=False,
+                )
+                if not outcome.ok:
+                    raise outcome.exc or RuntimeError(outcome.error or "schema bootstrap failed")
                 self._schema_bootstrapped.add(bootstrap_key)
                 self.schema_error = None
             except Exception as exc:  # pragma: no cover - bootstrap should not block the app
@@ -263,20 +415,26 @@ class VoiceprintGraphStore:
         )
 
     def _query_single(self, query: str, **params: Any):
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                return session.run(query, **params).single()
-        finally:
-            driver.close()
+        def run() -> Any:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
+                    return session.run(graph_query(query, policy=self.policy), **params).single()
+            finally:
+                driver.close()
+
+        return self._run("read", run, label="query single")
 
     def _query_all(self, query: str, **params: Any) -> list[dict[str, Any]]:
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                return [dict(row) for row in session.run(query, **params)]
-        finally:
-            driver.close()
+        def run() -> list[dict[str, Any]]:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
+                    return [dict(row) for row in session.run(graph_query(query, policy=self.policy), **params)]
+            finally:
+                driver.close()
+
+        return self._run("read", run, label="query all")
 
     @staticmethod
     def _candidate_id_from_row(row: dict[str, Any]) -> str:
@@ -349,13 +507,34 @@ class VoiceprintGraphStore:
         LIMIT $limit
         """
         results: list[dict[str, Any]] = []
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                version_rows = [dict(row) for row in session.run(version_query, user_id=user_id, embedding=list(embedding), limit=top_k)]
-                sample_rows = [dict(row) for row in session.run(sample_query, user_id=user_id, embedding=list(embedding), limit=top_k)]
-        finally:
-            driver.close()
+
+        def run() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
+                    version_rows = [
+                        dict(row)
+                        for row in session.run(
+                            graph_query(version_query, policy=self.policy),
+                            user_id=user_id,
+                            embedding=list(embedding),
+                            limit=top_k,
+                        )
+                    ]
+                    sample_rows = [
+                        dict(row)
+                        for row in session.run(
+                            graph_query(sample_query, policy=self.policy),
+                            user_id=user_id,
+                            embedding=list(embedding),
+                            limit=top_k,
+                        )
+                    ]
+            finally:
+                driver.close()
+            return version_rows, sample_rows
+
+        version_rows, sample_rows = self._run("read", run, label="vector candidate search")
         combined: dict[str, dict[str, Any]] = {}
         for row in version_rows + sample_rows:
             candidate_id = self._candidate_id_from_row(row)
@@ -394,158 +573,172 @@ class VoiceprintGraphStore:
         if current_version_id:
             lineage_mode = "append" if append else "replace"
 
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                session.run(
-                    """
-                    MERGE (identity:VoiceIdentity {user_id: $user_id})
-                      ON CREATE SET identity.created_at = datetime()
-                    MERGE (group:VoiceprintGroup {group_key: $group_key})
-                      ON CREATE SET group.created_at = datetime()
-                    SET group.user_id = $user_id,
-                        group.scope = $scope,
-                        group.device_id = $device_id,
-                        group.label = $group_label,
-                        group.source = $source,
-                        group.updated_at = datetime(),
-                        group.deleted = false,
-                        group.deleted_at = NULL,
-                        group.last_source = $source,
-                        group.last_sample_count = $sample_count,
-                        group.current_version_id = $version_id
-                    MERGE (identity)-[:HAS_GROUP]->(group)
-                    """,
-                    user_id=user_id,
-                    group_key=group_key,
-                    scope=scope,
-                    device_id=device_id or "",
-                    group_label=device_id or user_id,
-                    source=source,
-                    sample_count=len(sample_rows),
-                    version_id=version_id,
-                )
-                if sample_rows:
+        def _work() -> None:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
                     session.run(
-                        """
-                        MATCH (group:VoiceprintGroup {group_key: $group_key})
-                        MATCH (version:VoiceprintVersion {version_id: $version_id})
-                        UNWIND $samples AS sample
-                        CREATE (voice_sample:VoiceprintSample {
-                            sample_id: sample.sample_id,
-                            user_id: $user_id,
-                            group_key: $group_key,
-                            device_id: $device_id,
-                            version_id: $version_id,
-                            sha256: sample.sha256,
-                            path: sample.path,
-                            source: sample.source,
-                            sample_rate: sample.sample_rate,
-                            duration_seconds: sample.duration_seconds,
-                            energy: sample.energy,
-                            embedding: sample.embedding,
-                            added_ts_ms: sample.added_ts_ms,
-                            created_at: datetime()
-                        })
-                        MERGE (group)-[:HAS_SAMPLE]->(voice_sample)
-                        MERGE (version)-[:HAS_SAMPLE]->(voice_sample)
-                        """,
+                        self._q(
+                            """
+                            MERGE (identity:VoiceIdentity {user_id: $user_id})
+                              ON CREATE SET identity.created_at = datetime()
+                            MERGE (group:VoiceprintGroup {group_key: $group_key})
+                              ON CREATE SET group.created_at = datetime()
+                            SET group.user_id = $user_id,
+                                group.scope = $scope,
+                                group.device_id = $device_id,
+                                group.label = $group_label,
+                                group.source = $source,
+                                group.updated_at = datetime(),
+                                group.deleted = false,
+                                group.deleted_at = NULL,
+                                group.last_source = $source,
+                                group.last_sample_count = $sample_count,
+                                group.current_version_id = $version_id
+                            MERGE (identity)-[:HAS_GROUP]->(group)
+                            """,
+                        ),
                         user_id=user_id,
                         group_key=group_key,
+                        scope=scope,
                         device_id=device_id or "",
+                        group_label=device_id or user_id,
+                        source=source,
+                        sample_count=len(sample_rows),
                         version_id=version_id,
-                        samples=[
-                            {
-                                "sample_id": uuid.uuid4().hex,
-                                "sha256": sample.get("sha256", ""),
-                                "path": sample.get("path", ""),
-                                "source": sample.get("source", source),
-                                "sample_rate": sample.get("sample_rate"),
-                                "duration_seconds": sample.get("duration_seconds"),
-                                "energy": sample.get("energy"),
-                                "embedding": sample.get("embedding"),
-                                "added_ts_ms": sample.get("added_ts_ms"),
-                            }
-                            for sample in sample_rows
-                        ],
-                    )
-                session.run(
-                    """
-                    MATCH (group:VoiceprintGroup {group_key: $group_key})
-                    CREATE (version:VoiceprintVersion {
-                        version_id: $version_id
-                    })
-                    CREATE (group)-[:HAS_VERSION]->(version)
-                    SET version.active = true
-                    """,
-                    group_key=group_key,
-                    version_id=version_id,
-                )
-                session.run(
-                    """
-                    MATCH (group:VoiceprintGroup {group_key: $group_key})
-                    MATCH (version:VoiceprintVersion {version_id: $version_id})
-                    SET version.user_id = $user_id,
-                        version.group_key = $group_key,
-                        version.scope = $scope,
-                        version.device_id = $device_id,
-                        version.embedding = $embedding,
-                        version.threshold = $threshold,
-                        version.sample_count = $sample_count,
-                        version.samples_json = $samples_json,
-                        version.append = $append,
-                        version.lineage_mode = $lineage_mode,
-                        version.source = $source,
-                        version.capture_id = $capture_id,
-                        version.session_id = $session_id,
-                        version.created_at = datetime(),
-                        version.active = true
-                    """,
-                    group_key=group_key,
-                    version_id=version_id,
-                    user_id=user_id,
-                    scope=scope,
-                    device_id=device_id or "",
-                    embedding=list(embedding_mean),
-                    threshold=threshold,
-                    sample_count=len(sample_rows),
-                    samples_json=json.dumps(samples, ensure_ascii=False),
-                    append=append,
-                    lineage_mode=lineage_mode,
-                    source=source,
-                    capture_id=capture_id or "",
-                    session_id=session_id or "",
-                )
-                if current_version_id:
+                    ).consume()
+                    if sample_rows:
+                        session.run(
+                            self._q(
+                                """
+                                MATCH (group:VoiceprintGroup {group_key: $group_key})
+                                MATCH (version:VoiceprintVersion {version_id: $version_id})
+                                UNWIND $samples AS sample
+                                CREATE (voice_sample:VoiceprintSample {
+                                    sample_id: sample.sample_id,
+                                    user_id: $user_id,
+                                    group_key: $group_key,
+                                    device_id: $device_id,
+                                    version_id: $version_id,
+                                    sha256: sample.sha256,
+                                    path: sample.path,
+                                    source: sample.source,
+                                    sample_rate: sample.sample_rate,
+                                    duration_seconds: sample.duration_seconds,
+                                    energy: sample.energy,
+                                    embedding: sample.embedding,
+                                    added_ts_ms: sample.added_ts_ms,
+                                    created_at: datetime()
+                                })
+                                MERGE (group)-[:HAS_SAMPLE]->(voice_sample)
+                                MERGE (version)-[:HAS_SAMPLE]->(voice_sample)
+                                """,
+                            ),
+                            user_id=user_id,
+                            group_key=group_key,
+                            device_id=device_id or "",
+                            version_id=version_id,
+                            samples=[
+                                {
+                                    "sample_id": uuid.uuid4().hex,
+                                    "sha256": sample.get("sha256", ""),
+                                    "path": sample.get("path", ""),
+                                    "source": sample.get("source", source),
+                                    "sample_rate": sample.get("sample_rate"),
+                                    "duration_seconds": sample.get("duration_seconds"),
+                                    "energy": sample.get("energy"),
+                                    "embedding": sample.get("embedding"),
+                                    "added_ts_ms": sample.get("added_ts_ms"),
+                                }
+                                for sample in sample_rows
+                            ],
+                        ).consume()
                     session.run(
-                        """
-                        MATCH (group:VoiceprintGroup {group_key: $group_key})-[rel:ACTIVE_VERSION]->(prev:VoiceprintVersion {version_id: $prev_version_id})
-                        DELETE rel
-                        WITH prev
-                        MATCH (version:VoiceprintVersion {version_id: $version_id})
-                        MERGE (version)-[:DERIVED_FROM]->(prev)
-                        SET prev.active = false,
-                            prev.superseded_at = datetime()
-                        """,
+                        self._q(
+                            """
+                            MATCH (group:VoiceprintGroup {group_key: $group_key})
+                            CREATE (version:VoiceprintVersion {
+                                version_id: $version_id
+                            })
+                            CREATE (group)-[:HAS_VERSION]->(version)
+                            SET version.active = true
+                            """,
+                        ),
                         group_key=group_key,
-                        prev_version_id=current_version_id,
                         version_id=version_id,
-                    )
-                session.run(
-                    """
-                    MATCH (group:VoiceprintGroup {group_key: $group_key})
-                    MATCH (version:VoiceprintVersion {version_id: $version_id})
-                    MERGE (group)-[:ACTIVE_VERSION]->(version)
-                    SET group.active_version_id = $version_id,
-                        group.updated_at = datetime(),
-                        version.active = true
-                    """,
-                    group_key=group_key,
-                    version_id=version_id,
-                )
-        finally:
-            driver.close()
+                    ).consume()
+                    session.run(
+                        self._q(
+                            """
+                            MATCH (group:VoiceprintGroup {group_key: $group_key})
+                            MATCH (version:VoiceprintVersion {version_id: $version_id})
+                            SET version.user_id = $user_id,
+                                version.group_key = $group_key,
+                                version.scope = $scope,
+                                version.device_id = $device_id,
+                                version.embedding = $embedding,
+                                version.threshold = $threshold,
+                                version.sample_count = $sample_count,
+                                version.samples_json = $samples_json,
+                                version.append = $append,
+                                version.lineage_mode = $lineage_mode,
+                                version.source = $source,
+                                version.capture_id = $capture_id,
+                                version.session_id = $session_id,
+                                version.created_at = datetime(),
+                                version.active = true
+                            """,
+                        ),
+                        group_key=group_key,
+                        version_id=version_id,
+                        user_id=user_id,
+                        scope=scope,
+                        device_id=device_id or "",
+                        embedding=list(embedding_mean),
+                        threshold=threshold,
+                        sample_count=len(sample_rows),
+                        samples_json=json.dumps(samples, ensure_ascii=False),
+                        append=append,
+                        lineage_mode=lineage_mode,
+                        source=source,
+                        capture_id=capture_id or "",
+                        session_id=session_id or "",
+                    ).consume()
+                    if current_version_id:
+                        session.run(
+                            self._q(
+                                """
+                                MATCH (group:VoiceprintGroup {group_key: $group_key})-[rel:ACTIVE_VERSION]->(prev:VoiceprintVersion {version_id: $prev_version_id})
+                                DELETE rel
+                                WITH prev
+                                MATCH (version:VoiceprintVersion {version_id: $version_id})
+                                MERGE (version)-[:DERIVED_FROM]->(prev)
+                                SET prev.active = false,
+                                    prev.superseded_at = datetime()
+                                """,
+                            ),
+                            group_key=group_key,
+                            prev_version_id=current_version_id,
+                            version_id=version_id,
+                        ).consume()
+                    session.run(
+                        self._q(
+                            """
+                            MATCH (group:VoiceprintGroup {group_key: $group_key})
+                            MATCH (version:VoiceprintVersion {version_id: $version_id})
+                            MERGE (group)-[:ACTIVE_VERSION]->(version)
+                            SET group.active_version_id = $version_id,
+                                group.updated_at = datetime(),
+                                version.active = true
+                            """,
+                        ),
+                        group_key=group_key,
+                        version_id=version_id,
+                    ).consume()
+            finally:
+                driver.close()
 
+        self._run("write", _work, label="save voiceprint")
         record = {
             "user_id": user_id,
             "group_key": group_key,
@@ -617,55 +810,121 @@ class VoiceprintGraphStore:
         except (TypeError, ValueError):
             pass
 
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                best_row = None
-                try:
-                    rows = [
-                        dict(row)
-                        for row in session.run(
-                            """
-                            CALL db.index.vector.queryNodes('speaker_embedding_idx', 5, $embedding) YIELD node, score
-                            WHERE node:Speaker
-                            RETURN node.user_id AS speaker_user_id, score AS score
-                            ORDER BY score DESC LIMIT 1
-                            """,
-                            embedding=list(embedding),
-                        )
-                    ]
-                    if rows:
-                        best_row = rows[0]
-                except Exception:
+        def _work() -> None:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
                     best_row = None
+                    try:
+                        rows = [
+                            dict(row)
+                            for row in session.run(
+                                """
+                                CALL db.index.vector.queryNodes('speaker_embedding_idx', 5, $embedding) YIELD node, score
+                                WHERE node:Speaker
+                                RETURN node.user_id AS speaker_user_id, score AS score
+                                ORDER BY score DESC LIMIT 1
+                                """,
+                                embedding=list(embedding),
+                            )
+                        ]
+                        if rows:
+                            best_row = rows[0]
+                    except Exception:
+                        best_row = None
 
-                best_score = float(best_row["score"]) if best_row else 0.0
-                if best_row and str(best_row.get("speaker_user_id")) != str(user_id) and best_score >= match_threshold:
-                    # Exclusive absorption guard: only cross-link the owner to a
-                    # *foreign* Speaker when the match is clearly better than the
-                    # owner's own embedding (never absorb a near-threshold foreign
-                    # match that could mis-unify the owner's identity).
-                    embed = np.asarray(embedding, dtype=float)
-                    norm = float(np.linalg.norm(embed))
-                    if norm:
-                        embed = embed / norm
-                    owner_rows = [
-                        dict(r)
-                        for r in session.run(
-                            """
-                            CALL db.index.vector.queryNodes('speaker_embedding_idx', 1, $embedding) YIELD node, score
-                            WHERE node:Speaker AND toLower(node.user_id) = toLower($user_id)
-                            RETURN score AS score
-                            LIMIT 1
-                            """,
-                            embedding=list(embedding),
-                            user_id=user_id,
-                        )
-                    ]
-                    self_score = float(owner_rows[0]["score"]) if owner_rows else 0.0
-                    if self_score >= best_score:
-                        method = "embedding_match_existing_owner"
+                    best_score = float(best_row["score"]) if best_row else 0.0
+                    if best_row and str(best_row.get("speaker_user_id")) != str(user_id) and best_score >= match_threshold:
+                        # Exclusive absorption guard: only cross-link the owner to a
+                        # *foreign* Speaker when the match is clearly better than the
+                        # owner's own embedding (never absorb a near-threshold foreign
+                        # match that could mis-unify the owner's identity).
+                        embed = np.asarray(embedding, dtype=float)
+                        norm = float(np.linalg.norm(embed))
+                        if norm:
+                            embed = embed / norm
+                        owner_rows = [
+                            dict(r)
+                            for r in session.run(
+                                """
+                                CALL db.index.vector.queryNodes('speaker_embedding_idx', 1, $embedding) YIELD node, score
+                                WHERE node:Speaker AND toLower(node.user_id) = toLower($user_id)
+                                RETURN score AS score
+                                LIMIT 1
+                                """,
+                                embedding=list(embedding),
+                                user_id=user_id,
+                            )
+                        ]
+                        self_score = float(owner_rows[0]["score"]) if owner_rows else 0.0
+                        if self_score >= best_score:
+                            method = "embedding_match_existing_owner"
+                            session.run(
+                                self._q(
+                                    """
+                                    MERGE (speaker:Speaker {user_id: $user_id})
+                                      ON CREATE SET speaker.name = $user_id, speaker.created_at = datetime()
+                                    SET speaker.embedding = $embedding,
+                                        speaker.is_owner_voiceprint = true,
+                                        speaker.updated_at = datetime()
+                                    WITH speaker
+                                    MERGE (identity:VoiceIdentity {user_id: $user_id})
+                                    MERGE (identity)-[r:IS_SPEAKER]->(speaker)
+                                    SET r.score = 1.0, r.method = $method, r.linked_at = datetime()
+                                    """,
+                                ),
+                                user_id=user_id,
+                                embedding=list(embedding),
+                                method=method,
+                            ).consume()
+                            global_link = link_global_speaker_by_label(session, user_id, embedding, policy=self.policy)
+                            result = {
+                                "linked": True,
+                                "enabled": True,
+                                "created": True,
+                                "matched_speaker_user_id": user_id,
+                                "score": 1.0,
+                                "method": method,
+                            }
+                            if global_link:
+                                result["global_speaker"] = global_link
+                            return result
+
+                        speaker_user_id = str(best_row["speaker_user_id"])
                         session.run(
+                            self._q(
+                                """
+                                MERGE (identity:VoiceIdentity {user_id: $user_id})
+                                MERGE (speaker:Speaker {user_id: $speaker_user_id})
+                                  ON CREATE SET speaker.name = $speaker_user_id, speaker.created_at = datetime()
+                                SET speaker.embedding = $embedding, speaker.last_matched_at = datetime()
+                                MERGE (identity)-[r:IS_SPEAKER]->(speaker)
+                                SET r.score = $score, r.method = 'embedding_match', r.linked_at = datetime()
+                                """,
+                            ),
+                            user_id=user_id,
+                            speaker_user_id=speaker_user_id,
+                            embedding=list(embedding),
+                            score=best_score,
+                        ).consume()
+                        global_link = link_global_speaker_by_label(session, user_id, embedding, policy=self.policy)
+                        result = {
+                            "linked": True,
+                            "enabled": True,
+                            "created": False,
+                            "matched_speaker_user_id": speaker_user_id,
+                            "score": best_score,
+                            "method": "embedding_match",
+                        }
+                        if global_link:
+                            result["global_speaker"] = global_link
+                        return result
+
+                    method = "owner_voiceprint_created"
+                    if best_row and str(best_row.get("speaker_user_id")) == str(user_id):
+                        method = "embedding_match_existing_owner"
+                    session.run(
+                        self._q(
                             """
                             MERGE (speaker:Speaker {user_id: $user_id})
                               ON CREATE SET speaker.name = $user_id, speaker.created_at = datetime()
@@ -677,84 +936,27 @@ class VoiceprintGraphStore:
                             MERGE (identity)-[r:IS_SPEAKER]->(speaker)
                             SET r.score = 1.0, r.method = $method, r.linked_at = datetime()
                             """,
-                            user_id=user_id,
-                            embedding=list(embedding),
-                            method=method,
-                        )
-                        global_link = link_global_speaker_by_label(session, user_id, embedding)
-                        result = {
-                            "linked": True,
-                            "enabled": True,
-                            "created": True,
-                            "matched_speaker_user_id": user_id,
-                            "score": 1.0,
-                            "method": method,
-                        }
-                        if global_link:
-                            result["global_speaker"] = global_link
-                        return result
-
-                    speaker_user_id = str(best_row["speaker_user_id"])
-                    session.run(
-                        """
-                        MERGE (identity:VoiceIdentity {user_id: $user_id})
-                        MERGE (speaker:Speaker {user_id: $speaker_user_id})
-                          ON CREATE SET speaker.name = $speaker_user_id, speaker.created_at = datetime()
-                        SET speaker.embedding = $embedding, speaker.last_matched_at = datetime()
-                        MERGE (identity)-[r:IS_SPEAKER]->(speaker)
-                        SET r.score = $score, r.method = 'embedding_match', r.linked_at = datetime()
-                        """,
+                        ),
                         user_id=user_id,
-                        speaker_user_id=speaker_user_id,
                         embedding=list(embedding),
-                        score=best_score,
-                    )
-                    global_link = link_global_speaker_by_label(session, user_id, embedding)
+                        method=method,
+                    ).consume()
+                    global_link = link_global_speaker_by_label(session, user_id, embedding, policy=self.policy)
                     result = {
                         "linked": True,
                         "enabled": True,
-                        "created": False,
-                        "matched_speaker_user_id": speaker_user_id,
-                        "score": best_score,
-                        "method": "embedding_match",
+                        "created": True,
+                        "matched_speaker_user_id": user_id,
+                        "score": 1.0,
+                        "method": method,
                     }
                     if global_link:
                         result["global_speaker"] = global_link
                     return result
+            finally:
+                driver.close()
 
-                method = "owner_voiceprint_created"
-                if best_row and str(best_row.get("speaker_user_id")) == str(user_id):
-                    method = "embedding_match_existing_owner"
-                session.run(
-                    """
-                    MERGE (speaker:Speaker {user_id: $user_id})
-                      ON CREATE SET speaker.name = $user_id, speaker.created_at = datetime()
-                    SET speaker.embedding = $embedding,
-                        speaker.is_owner_voiceprint = true,
-                        speaker.updated_at = datetime()
-                    WITH speaker
-                    MERGE (identity:VoiceIdentity {user_id: $user_id})
-                    MERGE (identity)-[r:IS_SPEAKER]->(speaker)
-                    SET r.score = 1.0, r.method = $method, r.linked_at = datetime()
-                    """,
-                    user_id=user_id,
-                    embedding=list(embedding),
-                    method=method,
-                )
-                global_link = link_global_speaker_by_label(session, user_id, embedding)
-                result = {
-                    "linked": True,
-                    "enabled": True,
-                    "created": True,
-                    "matched_speaker_user_id": user_id,
-                    "score": 1.0,
-                    "method": method,
-                }
-                if global_link:
-                    result["global_speaker"] = global_link
-                return result
-        finally:
-            driver.close()
+        return self._run("write", _work, label="link global speakers")
 
     def get_identity_linkage(self, user_id: str) -> list[dict[str, Any]]:
         query = """
@@ -965,9 +1167,14 @@ class VoiceprintGraphStore:
         )
         RETURN group.group_key AS group_key
         """
-        driver = self._driver()
-        try:
-            with driver.session(database=self.database) as session:
-                return session.run(query, group_key=group_key, user_id=user_id).single() is not None
-        finally:
-            driver.close()
+        def _work() -> None:
+            driver = self._driver()
+            try:
+                with driver.session(database=self.database) as session:
+                    return session.run(
+                        graph_query(query, policy=self.policy), group_key=group_key, user_id=user_id
+                    ).single() is not None
+            finally:
+                driver.close()
+
+        return bool(self._run("write", _work, label="delete device voiceprint"))

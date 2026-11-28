@@ -82,3 +82,58 @@ def test_capture_dir_env(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("SOPHIA_CAPTURE_DIR", str(capture))
     config = load_config(None)
     assert config.paths.capture_dir == str(capture)
+
+
+def test_runtime_env_overrides_do_not_leak_into_neo4j_config(monkeypatch) -> None:
+    monkeypatch.setenv("SOPHIA_ALLOW_HF_DOWNLOADS", "true")
+    monkeypatch.setenv("SOPHIA_MAX_MEMORY_GB", "4")
+    monkeypatch.setenv("SOPHIA_AUDIO_CONVERSION_ENABLED", "false")
+    monkeypatch.setenv("NEO4J_URI", "bolt://example:7687")
+
+    config = load_config(None)
+
+    assert config.runtime.allow_hf_downloads is True
+    assert config.runtime.max_memory_gb == 4.0
+    assert config.runtime.audio_conversion_enabled is False
+    assert config.neo4j.uri == "bolt://example:7687"
+    assert "allow_hf_downloads" not in config.neo4j.model_dump()
+
+
+def test_meeting_queue_defaults_are_conservative_for_a_cpu_only_box(monkeypatch) -> None:
+    """One meeting at a time: an in-flight job holds the decoded clip in RAM."""
+
+    for name in (
+        "SOPHIA_MEETING_MAX_CONCURRENCY",
+        "SOPHIA_MEETING_MAX_QUEUE",
+        "SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    config = load_config(None)
+
+    assert config.runtime.meeting_max_concurrency == 1
+    assert config.runtime.meeting_max_queue == 2
+    assert config.runtime.meeting_queue_retry_after_seconds == 30.0
+
+
+def test_meeting_queue_env_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("SOPHIA_MEETING_MAX_CONCURRENCY", "3")
+    monkeypatch.setenv("SOPHIA_MEETING_MAX_QUEUE", "5")
+    monkeypatch.setenv("SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS", "12.5")
+
+    config = load_config(None)
+
+    assert config.runtime.meeting_max_concurrency == 3
+    assert config.runtime.meeting_max_queue == 5
+    assert config.runtime.meeting_queue_retry_after_seconds == 12.5
+
+
+def test_meeting_queue_yaml_config(tmp_path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("runtime:\n  meeting_max_concurrency: 2\n  meeting_max_queue: 0\n")
+
+    config = load_config(str(cfg))
+
+    assert config.runtime.meeting_max_concurrency == 2
+    assert config.runtime.meeting_max_queue == 0
+    assert config.runtime.meeting_task_ttl_hours == 24.0  # untouched defaults survive

@@ -41,9 +41,15 @@ def test_healthz(tmp_path, monkeypatch) -> None:
 
 def test_readyz(tmp_path, monkeypatch) -> None:
     client = _make_client(tmp_path, monkeypatch)
+    monkeypatch.setattr("voice_agent.server.readiness.shutil.which", lambda name: "/usr/bin/ffmpeg")
     r = client.get("/readyz")
     assert r.status_code == 200
-    assert r.json()["ok"] is True
+    body = r.json()
+    assert body["ok"] is True
+    assert body["protocol"] == "native_ws"
+    assert body["blocking_failures"] == []
+    assert body["checks"]["voiceprint_registry"]["ok"] is True
+    assert body["checks"]["artifacts_dir"]["writable"] is True
 
 
 def test_status_keys(tmp_path, monkeypatch) -> None:

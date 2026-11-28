@@ -11,7 +11,6 @@ import requests
 
 from .provider_base import LLMProvider, LLMResponse
 
-
 AUTO_ROUTER_MODEL_PREFIX = "auto/"
 _LOCAL_HOST_SUFFIXES = (
     ".lan",
