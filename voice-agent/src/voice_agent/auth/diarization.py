@@ -1,12 +1,31 @@
 from __future__ import annotations
 
 import numpy as np
-from sklearn.cluster import AgglomerativeClustering
-from sklearn.preprocessing import normalize
 
 from .speaker_embedder import SpeakerEmbedder
 
 _SILERO_VAD = None
+
+
+def _require_sklearn():
+    """Load scikit-learn lazily.
+
+    scikit-learn is an optional dependency needed only for speaker
+    diarization. Importing it at module scope makes the whole server fail to
+    import (and the test suite fail to collect) when it is not installed, so
+    resolve it at the point of use instead. This mirrors the behaviour of a
+    diarization-only test calling ``pytest.importorskip("sklearn")``: the rest
+    of the application keeps working when the optional package is missing.
+    """
+    try:
+        from sklearn.cluster import AgglomerativeClustering
+        from sklearn.metrics import silhouette_score
+        from sklearn.preprocessing import normalize
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise RuntimeError(
+            "Speaker diarization requires the optional 'scikit-learn' dependency"
+        ) from exc
+    return AgglomerativeClustering, silhouette_score, normalize
 
 
 def _get_vad():
@@ -61,6 +80,7 @@ def diarize(
         merged = _merge_segments([{"start": c["start"], "end": c["end"]} for c in chunks], min_segment_s)
         return [{"start": merged[0]["start"], "end": merged[-1]["end"], "speaker": 0, "cluster_confidence": 1.0}]
 
+    AgglomerativeClustering, _, normalize = _require_sklearn()
     emb_valid = emb_matrix[valid]
     emb_normed = normalize(emb_valid, norm="l2")
     n = len(emb_normed)
@@ -161,7 +181,7 @@ def _pick_k(embeddings: np.ndarray, max_speakers: int | None, min_speakers: int,
     lo = max(2, min_speakers)
     if lo >= hi:
         return lo
-    from sklearn.metrics import silhouette_score
+    AgglomerativeClustering, silhouette_score, _ = _require_sklearn()
     best_k = 1
     best_score = -1
     for k in range(lo, hi):

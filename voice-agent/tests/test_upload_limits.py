@@ -18,7 +18,7 @@ class MemoryUpload(UploadFile):
         return self._data
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_read_upload_with_limits_accepts_valid_file():
     policy = UploadPolicy.build("test", 10, [".wav"])
     upload = MemoryUpload("clip.wav", b"12345")
@@ -27,7 +27,7 @@ async def test_read_upload_with_limits_accepts_valid_file():
     assert await read_upload_with_limits(upload, policy) == b"12345"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_read_upload_with_limits_rejects_empty_file():
     policy = UploadPolicy.build("test", 10, [".wav"])
     upload = MemoryUpload("clip.wav", b"")
@@ -37,7 +37,7 @@ async def test_read_upload_with_limits_rejects_empty_file():
     assert exc.value.status_code == 400
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_read_upload_with_limits_rejects_large_file():
     policy = UploadPolicy.build("test", 3, [".wav"])
     upload = MemoryUpload("clip.wav", b"1234")

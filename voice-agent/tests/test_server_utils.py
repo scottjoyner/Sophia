@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import io
 import time
 
+import pytest
 from starlette.datastructures import UploadFile
 
 from voice_agent.server.auth_session import (
@@ -85,6 +85,7 @@ def test_safe_upload_suffix_policy_rejects_unsupported() -> None:
         assert exc.status_code == 415
 
 
+@pytest.mark.anyio
 async def test_read_upload_with_limits() -> None:
     empty = UploadFile(filename="a.wav", file=io.BytesIO(b""))
     try:
