@@ -5,18 +5,26 @@
  *  - API/auth/dispatch requests: network-first; if offline, the client queues the
  *    interaction in IndexedDB and retries on reconnect (see index.html).
  */
-const CACHE = "sophia-shell-v1";
+const CACHE = "sophia-shell-v2";
 const SHELL = [
   "/",
   "/desktop",
   "/m",
   "/mobile",
   "/static/manifest.webmanifest",
+  "/static/sophia-status.js",
+  "/static/sophia-trust.js",
   "/static/icons/icon.svg",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
   "/static/icons/apple-touch-icon.png",
 ];
+
+// Never cache these: they are the server's live verdicts. A cached
+// /session/status could keep reporting `trusted: true` long after the session
+// expired, which is exactly the stale-trust bug the shared status module and
+// the trusted-session client exist to prevent.
+const NETWORK_ONLY_PREFIXES = ["/session/"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -36,6 +44,11 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return; // let non-GET (POST capture/tasks) hit network/client queue
   const url = new URL(req.url);
+  // Network-only: never read or write the cache for these, not even offline.
+  if (NETWORK_ONLY_PREFIXES.some((p) => url.pathname.startsWith(p))) {
+    event.respondWith(fetch(req));
+    return;
+  }
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/") || url.pathname.startsWith("/voiceprints/") || url.pathname.startsWith("/dispatch/") || url.pathname.startsWith("/tasks/") || url.pathname.startsWith("/system/") || url.pathname.startsWith("/capture") || url.pathname.startsWith("/meeting/")) {
     // Network-first for live data; fall back to cache only if both fail.
     event.respondWith(

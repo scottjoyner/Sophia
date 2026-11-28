@@ -74,6 +74,13 @@
     .pill button { background: none; border: 0; color: inherit; font: inherit; min-height: 0; padding: 0; }
 
     .layout { flex: 1; display: grid; grid-template-columns: 200px 1fr 340px; min-height: 0; }
+    #diagPanel { border-bottom: 1px solid var(--border); background: var(--panel); padding: 6px 16px; font-size: 12px; color: var(--muted); }
+    #diagPanel summary { cursor: pointer; color: var(--muted-2); }
+    .diag-log { max-height: 130px; overflow-y: auto; margin-top: 6px; background: #071019; border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; }
+    .sophia-log-row { white-space: pre-wrap; word-break: break-word; }
+    .sophia-log-error { color: var(--red); }
+    .sophia-log-warn { color: var(--amber); }
+    .sophia-log-info { color: var(--muted-2); }
     @media (max-width: 1080px) { .layout { grid-template-columns: 1fr; } #nav { display: none; } #inbox { display: none; } #inbox.show { display: flex; } }
     #nav { border-right: 1px solid var(--border); background: var(--panel); padding: 12px 8px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
     .nav-item { display: flex; align-items: center; gap: 10px; padding: 11px 12px; border-radius: 10px; color: var(--muted); background: transparent; border: 0; text-align: left; font-weight: 600; font-size: 13px; }
@@ -201,14 +208,21 @@
     <header class="topbar">
       <div class="brand">Sophia <span>Console</span> <span id="liveDot" class="live-dot" title="live event stream"></span></div>
       <div class="pills">
+        <div class="pill" id="statePill">state: …</div>
         <div class="pill" id="netPill">net: …</div>
         <div class="pill" id="modelPill">model: …</div>
         <div class="pill" id="graphPill">graph: …</div>
         <div class="pill" id="authPill">user: …</div>
+        <div class="pill" id="sessionPill" title="Server-side trusted voice session">session: …</div>
         <button class="pill" id="inboxToggle" title="Toggle task inbox">Tasks</button>
         <button class="pill" id="logoutBtn" title="Lock console">Lock</button>
       </div>
     </header>
+
+    <details id="diagPanel">
+      <summary>Diagnostics — refresh failures &amp; retries</summary>
+      <div class="diag-log" id="diagLog"><div class="sophia-log-info">No refresh failures yet.</div></div>
+    </details>
 
     <div class="layout">
       <nav id="nav">
@@ -250,6 +264,10 @@
             <div class="voice-strip">
               <button class="ghost" id="backfillBtn" type="button" title="Re-link all enrolled voiceprints into the global Speaker pool">Backfill global speakers</button>
               <span id="backfillStatus" class="voice-status"></span>
+            </div>
+            <div class="voice-strip">
+              <button class="ghost" id="forgetTrustBtn" type="button" title="Delete this device's trusted voice session locally and on the server">Forget trusted session</button>
+              <span id="trustStatus" class="voice-status">Checking trusted session…</span>
             </div>
             <div id="voiceHealth"></div>
           </div>
@@ -303,6 +321,10 @@
                 <button class="warn" id="processMeetingBtn" type="button" disabled>Process Meeting</button>
               </div>
               <div class="meter"><div id="meetingProgress"></div></div>
+              <div class="row" id="meetingQueueRow" style="margin-top:8px;align-items:center;">
+                <div id="meetingQueue" class="hint" title="Bounded meeting worker queue (server admission control)">queue: checking…</div>
+                <button class="danger" id="cancelMeetingBtn" type="button" hidden>Cancel Meeting</button>
+              </div>
               <div id="meetingStatus" class="hint">Upload an audio file to process.</div>
               <div id="meetingResults" style="display:none;">
                 <div id="meetingTranscript" style="margin-top:10px;"></div>
@@ -375,11 +397,25 @@
 
   <div id="toast"></div>
 
+<script src="/static/sophia-status.js"></script>
+<script src="/static/sophia-trust.js"></script>
 <script>
 (() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
   const loginEl = $('login'), appEl = $('app');
+  // Shared with the legacy page (/legacy): one visible state pill, one failure
+  // log, one backoff schedule, one refreshTopStatus() loop.
+  const StatusApi = window.SophiaStatus;
+  // Server-owned trusted voice sessions (P0.1). Same deal: the trust rules live
+  // in one module, and the console only renders what it reports.
+  const TrustApi = window.SophiaTrust;
+  if (!StatusApi) {
+    $('statePill').textContent = 'state: degraded — status module missing';
+    $('diagLog').innerHTML = '<div class="sophia-log-error">shared status module missing; refresh failures cannot be surfaced</div>';
+    throw new Error('SophiaStatus is unavailable');
+  }
+  // (the hub itself is created below, once updateNetPill exists)
 
   // ---------- helpers ----------
   function toast(msg, ms = 2600) {
@@ -424,11 +460,24 @@
   async function _dbDelete(id) { try { const db = await _openDB(); await new Promise((res) => { const tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(id); tx.oncomplete = res; }); } catch {} }
   function updateNetPill() {
     const p = $('netPill');
+    const offline = isOffline || Boolean(hub && hub.state() === 'offline');
+    const why = offline && hub ? hub.detail() : '';
     _dbCount().then((n) => {
-      if (isOffline) { p.className = 'pill bad'; p.textContent = 'net: offline' + (n ? ' (' + n + ' queued)' : ''); }
+      if (offline) { p.className = 'pill bad'; p.textContent = 'net: offline' + (n ? ' (' + n + ' queued)' : '') + (why ? ' — ' + why : ''); }
       else { p.className = 'pill ok'; p.textContent = 'net: online'; }
     });
   }
+  // Created after updateNetPill/isOffline exist: the hub calls onState during
+  // construction, and onState is what repaints the net pill.
+  const STATUS_REFRESH_MS = 15000;
+  let hub = null;   // assigned below; updateNetPill runs during construction
+  hub = StatusApi.createStatusHub({
+    pill: $('statePill'),
+    log: $('diagLog'),
+    pillPrefix: 'state: ',
+    intervalMs: STATUS_REFRESH_MS,
+    onState: () => { if (hub) updateNetPill(); },
+  });
   window.addEventListener('offline', () => { isOffline = true; updateNetPill(); });
   window.addEventListener('online', () => { isOffline = false; updateNetPill(); flushOffline(); });
   updateNetPill();
@@ -454,6 +503,17 @@
     micChunks: [],
     lastVoiceBlob: null,
     lastMeetingResult: null,
+    meetingTaskId: null,
+    // Bounded-queue facts the meeting view renders: the last /status depth, and
+    // whether the submit control must say the upload would be refused.
+    meetingQueueSaturated: false,
+    meetingQueueSnapshot: null,
+    // True between "Process Meeting" being accepted and the upload resolving, so
+    // the submit affordance is owned in one place instead of by each caller.
+    meetingSubmitting: false,
+    // Set while a cancel is in flight, so the cancel button cannot be double-fired
+    // and the panel shows a pending cancel rather than pretending it landed.
+    meetingCancelling: false,
     lastEventId: 0,
   };
 
@@ -462,7 +522,8 @@
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.dataset.panel === tab));
     if (tab === 'voice') refreshVoiceHealth();
-    if (tab === 'meetings') loadMeetingHistory();
+    // resumeMeetingTask re-attaches to a task started before a refresh/restart.
+    if (tab === 'meetings') { loadMeetingHistory(); resumeMeetingTask(); refreshQueueDepth(); }
     if (tab === 'dispatch') refreshDispatchStatus();
   }
   document.querySelectorAll('.nav-item').forEach(btn => btn.addEventListener('click', () => goTab(btn.dataset.tab)));
@@ -471,43 +532,160 @@
   // ---------- boot ----------
   async function boot() {
     try {
-      const r = await api('/auth/session');
-      const d = await r.json();
+      const d = await hub.fetchJSON('/auth/session', { scope: 'auth session' });
       if (!d.authenticated) { showLogin(); return; }
       state.session = d;
       enterApp();
-    } catch { showLogin(); }
+    } catch (err) {
+      // A dead server must not masquerade as "you need to log in".
+      hub.fail('auth session', '/auth/session: ' + (err.message || err));
+      showLogin(err);
+    }
   }
-  function showLogin() { loginEl.classList.remove('hidden'); appEl.style.display = 'none'; }
+  function showLogin(why) {
+    loginEl.classList.remove('hidden'); appEl.style.display = 'none';
+    const e = $('loginError');
+    if (why && e) e.textContent = 'Cannot reach Sophia: ' + (why.message || why);
+  }
   async function enterApp() {
     loginEl.classList.add('hidden'); appEl.style.display = 'flex';
     $('authPill').textContent = 'user: ' + (state.session.user_id || 'scott');
-    await refreshStatus();
+    // Server first, before anything is painted: /session/status is the verdict,
+    // and the local cache is only read if that request cannot be answered.
+    if (trust) { trust.start(); renderTrust(trust.status()); await trust.refresh(); }
+    hub.start(STATUS_REFRESH_MS);
     pollEvents(); setInterval(pollEvents, 3000);
     addMessage('assistant', "Welcome to Sophia. I'm connected to the AssistX auto-router. Ask me anything — if you request a task, I'll extract it and route it to AssistX automatically.");
   }
 
-  async function refreshStatus() {
-    try {
-      const s = await (await api('/status')).json();
-      const llm = s.llm || {};
-      const p = $('modelPill');
-      if (llm.assistant_configured) { p.className = 'pill ok'; p.textContent = 'model: ' + (llm.assistant_model || 'auto-router'); }
-      else { p.className = 'pill warn'; p.textContent = 'model: mock (no LLM configured)'; }
-    } catch {}
-    try {
-      const g = await (await api('/memory-graph/status')).json();
-      const p = $('graphPill');
-      if (g.password_configured) { p.className = 'pill ok'; p.textContent = 'graph: ready'; }
-      else { p.className = 'pill warn'; p.textContent = 'graph: not configured'; }
-    } catch {}
-    try {
-      const d = await (await api('/dispatch/status')).json();
-      const p = $('assistxPill');
-      if (d.assistx_reachable) { p.className = 'pill ok'; p.textContent = 'assistx: connected'; }
-      else { p.className = 'pill bad'; p.textContent = 'assistx: unreachable'; }
-    } catch {}
+  // Every top-bar pill is refreshed by ONE loop (hub.refreshTopStatus) instead
+  // of a one-shot call whose failures used to be swallowed by `catch {}`.
+  async function fetchModelPill() {
+    const s = await hub.fetchJSON('/status', { scope: 'model' });
+    // Same answer, no extra request: the meeting panel's queue depth rides along
+    // with the one /status read the shared loop already makes.
+    renderMeetingQueue(s.meeting_queue, true);
+    const llm = s.llm || {};
+    const p = $('modelPill');
+    if (llm.assistant_configured) { p.className = 'pill ok'; p.textContent = 'model: ' + (llm.assistant_model || 'auto-router'); }
+    else { p.className = 'pill warn'; p.textContent = 'model: mock (no LLM configured)'; }
   }
+  async function fetchGraphPill() {
+    const g = await hub.fetchJSON('/memory-graph/status', { scope: 'graph' });
+    const p = $('graphPill');
+    if (g.password_configured) { p.className = 'pill ok'; p.textContent = 'graph: ready'; hub.ok('graph'); }
+    else { p.className = 'pill warn'; p.textContent = 'graph: not configured'; hub.report('graph', 'warn', 'graph not configured'); }
+  }
+  async function fetchAssistxPill() {
+    const d = await hub.fetchJSON('/dispatch/status', { scope: 'assistx' });
+    const p = $('assistxPill');
+    if (d.assistx_reachable) {
+      p.className = 'pill ok'; p.textContent = 'assistx: connected';
+      if (!d.assistx_webhook_ok) hub.report('assistx', 'warn', 'assistx reachable but webhook ' + (d.assistx_webhook_status ?? 'n/a'));
+      else hub.ok('assistx');
+    } else {
+      p.className = 'pill bad'; p.textContent = 'assistx: unreachable';
+      hub.report('assistx', 'warn', 'assistx unreachable' + (d.assistx_webhook_error ? ': ' + d.assistx_webhook_error : ''));
+    }
+  }
+  hub.register('model', fetchModelPill);
+  hub.register('graph', fetchGraphPill);
+  hub.register('assistx', fetchAssistxPill);
+
+  // ---------- trusted voice session (server-owned, P0.1) ----------
+  // The server decides; this client mirrors and renders. The mirror is only
+  // allowed to be consulted when the server could not answer, so a local cache
+  // can never manufacture trust. No polling of its own: 'trust' joins the same
+  // refreshTopStatus() loop as every other pill, and the module's own timer
+  // only repaints the countdown.
+  const trust = TrustApi
+    ? TrustApi.createTrustedSession({ hub, userId: () => (state.session && state.session.user_id) || 'scott', sessionId: 'console' })
+    : null;
+  if (!trust) {
+    $('sessionPill').className = 'pill warn';
+    $('sessionPill').textContent = 'session: unknown';
+    $('trustStatus').textContent = 'Trusted-session module missing — trust cannot be shown.';
+  } else {
+    // Registered, not hand-scheduled: the ONE loop refreshes trusted state too.
+    hub.register('trust', () => trust.refresh());
+    trust.onChange(renderTrust);
+  }
+
+  function trustLabel(s) {
+    if (s.trusted) {
+      return 'trusted ' + TrustApi.formatRemaining(s.expiresInMs) + (s.source === 'cache' ? ' (cached)' : '');
+    }
+    return 'not trusted — ' + s.reason;
+  }
+
+  function trustStatusText(s) {
+    const bits = [];
+    if (s.trusted) bits.push('Trusted by the server · expires in ' + TrustApi.formatRemaining(s.expiresInMs) + ' of ' + TrustApi.formatRemaining(s.ttlMs));
+    else bits.push('Not trusted — ' + s.reasonText + ' (' + s.reason + ')');
+    if (s.source === 'cache') bits.push('server unreachable, showing the local cache');
+    if (s.pendingClear) bits.push('server clear still pending');
+    bits.push('device ' + s.deviceId);
+    return bits.join(' · ');
+  }
+
+  function trustCardHtml(s) {
+    let html = '<div class="health-card" id="trustCard" data-trusted="' + (s.trusted ? 'true' : 'false')
+      + '" data-trust-reason="' + escapeHtml(s.reason) + '" data-trust-source="' + escapeHtml(s.source)
+      + '" data-trust-remaining-ms="' + Math.round(s.expiresInMs) + '">';
+    html += '<div class="hc-title">Trusted Voice Session</div>';
+    html += '<div class="hc-row"><b>' + (s.trusted ? 'Trusted' : 'Not trusted') + '</b> — ' + escapeHtml(s.trusted ? 'the server trusts this device' : s.reasonText) + '</div>';
+    if (s.trusted) {
+      html += '<div class="hc-row">expires in ' + escapeHtml(TrustApi.formatRemaining(s.expiresInMs))
+        + ' · ttl ' + escapeHtml(TrustApi.formatRemaining(s.ttlMs))
+        + ' · checked ' + (s.source === 'cache' ? 'from the local cache (server silent)' : 'from the server') + '</div>';
+    } else {
+      html += '<div class="hc-row">reason <b>' + escapeHtml(s.reason) + '</b> — ' + escapeHtml(s.reasonText) + ' · verify your voice to restore trust</div>';
+    }
+    if (s.pendingClear) html += '<div class="hc-row" style="color:var(--amber);">server clear still pending — it is retried as soon as the server answers.</div>';
+    html += '<div class="hc-row">device <b>' + escapeHtml(s.deviceId) + '</b> · session ' + escapeHtml(s.sessionId) + '</div>';
+    html += '</div>';
+    return html;
+  }
+
+  // Rewrites only the trust card, so the 1s countdown never re-fetches the
+  // voiceprint health panels around it.
+  function renderTrust(s) {
+    const state_ = s || (trust ? trust.status() : null);
+    const pill = $('sessionPill'), line = $('trustStatus'), box = $('voiceHealth');
+    if (!state_) return;
+    if (pill) {
+      pill.className = 'pill ' + (state_.trusted ? (state_.source === 'cache' ? 'warn' : 'ok') : 'warn');
+      pill.textContent = 'session: ' + trustLabel(state_);
+      pill.setAttribute('title', trustStatusText(state_));
+    }
+    if (line) line.textContent = trustStatusText(state_);
+    if (!box) return;
+    const html = trustCardHtml(state_);
+    const card = box.querySelector('#trustCard');
+    if (card) card.outerHTML = html;
+    else box.insertAdjacentHTML('afterbegin', html);
+  }
+
+  $('forgetTrustBtn').addEventListener('click', async () => {
+    if (!trust) return;
+    const btn = $('forgetTrustBtn');
+    btn.disabled = true;
+    setTrustBusy('Forgetting trusted session…');
+    try {
+      await trust.forget();
+      toast('Trusted session forgotten.');
+    } finally {
+      btn.disabled = false;
+      renderTrust(trust.status());
+      refreshVoiceHealth();
+    }
+  });
+  function setTrustBusy(text_) {
+    const line = $('trustStatus');
+    if (line) line.textContent = text_;
+  }
+
+  function refreshStatus() { return hub.refreshTopStatus(); }
 
   // ---------- login ----------
   const loginMic = $('loginMic');
@@ -617,8 +795,10 @@
   function pushHistory(role, content) { state.history.push({ role, content }); if (state.history.length > 24) state.history.shift(); }
 
   async function currentContext() {
-    let devId = 'web';
-    try { devId = localStorage.getItem('sophia_device_id') || 'web'; } catch {}
+    // Same device id the trusted-session module hands to /auth/verify, so the
+    // capture context and the server's trusted row describe one browser.
+    let devId = trust ? trust.identity().device_id : 'web';
+    if (!devId) { try { devId = localStorage.getItem('sophia_device_id') || 'web'; } catch { devId = 'web'; } }
     const ctx = { platform: 'web', device_id: devId, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '' };
     if (navigator.geolocation) {
       try {
@@ -646,7 +826,7 @@
     };
     try {
       const res = await api('/api/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-      if (res.status === 401) { toast('Session expired — please log in again.'); showLogin(); return; }
+      if (res.status === 401) { toast('Session expired — please log in again.'); hub.authNeeded('session', 'session expired'); showLogin(); return; }
       if (!res.ok || !res.body) throw new Error('stream failed');
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
       while (true) {
@@ -668,9 +848,11 @@
       if (isOffline) {
         assistantEl.innerHTML = escapeHtml('⚠ Offline — message queued, will send when connection returns.');
         enqueueOffline({ fn: () => { assistantEl.remove(); sendRaw(text); } });
+        hub.report('chat', 'warn', 'chat queued offline');
       } else {
         assistantEl.innerHTML = escapeHtml('⚠ Could not reach the assistant: ' + err.message);
         const mp = $('modelPill'); mp.className = 'pill bad'; mp.textContent = 'model: error';
+        hub.fail('chat', '/api/chat/stream: ' + (err.message || err));
       }
     } finally {
       state.streaming = false; $('sendBtn').disabled = false;
@@ -731,7 +913,9 @@
           card._status.innerHTML = '<span class="badge extracted">extracted</span><span class="badge ingested">ingested ✓</span>' + ab + '<span class="t-meta">state: ' + escapeHtml(st) + (last ? ' · ' + escapeHtml(last) : '') + '</span>';
         }
         if (st === 'completed' || st === 'done' || assigned) return;
-      } catch {}
+      } catch (e) {
+        if (i === 4) hub.note('warn', 'trace', 'trace polling gave up for ' + correlationId + ': ' + (e.message || e));
+      }
     }
   }
   function cssEscape(s) { return String(s).replace(/[^a-zA-Z0-9_-]/g, c => '\\' + c); }
@@ -739,7 +923,7 @@
   let lastEventId = 0;
   async function pollEvents() {
     try {
-      const d = await (await api('/events?after_id=' + lastEventId + '&session_id=console')).json();
+      const d = await hub.fetchJSON('/events?after_id=' + lastEventId + '&session_id=console', { scope: 'events' });
       for (const ev of (d.events || [])) {
         lastEventId = Math.max(lastEventId, ev.id || 0);
         if (ev.type === 'tasks_ingested') {
@@ -749,7 +933,12 @@
           const n = (ev.payload.tasks || []).length; if (n) toast(n + ' task(s) extracted — routing to AssistX…');
         }
       }
-    } catch {}
+      $('liveDot').classList.add('on');
+    } catch {
+      // The event stream is the console's liveness signal: the hub records the
+      // failure (state pill + diagnostics log) while polling keeps retrying.
+      $('liveDot').classList.remove('on');
+    }
   }
   function sendMessage() {
     const text = $('composer').value.trim(); if (!text) return;
@@ -800,7 +989,14 @@
     const form = new FormData();
     form.append('audio', state.lastVoiceBlob, 'voice-check.webm');
     form.append('user_id', state.session.user_id || 'scott'); form.append('session_id', 'console');
+    // The device identity is what binds the server's trusted row to THIS
+    // browser; /session/status can then be asked about the same key later.
+    if (trust) {
+      form.append('device_id', trust.identity().device_id);
+      form.append('device_fingerprint', trust.identity().device_fingerprint);
+    }
     setVoice('', 'Verifying voice identity…');
+    hub.busy('voice', 'verifying voice clip');
     try {
       const r = await api('/auth/verify', { method: 'POST', body: form });
       const d = await r.json();
@@ -808,10 +1004,17 @@
       if (d.accepted) setVoice('ok', 'Voice accepted ' + pct + '%' + (d.match_source === 'historical_fallback' ? ' (fallback)' : ''));
       else setVoice('bad', 'Voice rejected ' + pct + '% — use “Override & retrain” to add this clip and improve the model.');
       if (showToast) toast((d.accepted ? 'Voice accepted ' : 'Voice rejected ') + pct + '%', 3200);
+      // A rejected clip is a real degraded state, not a silent no-op.
+      if (d.accepted) hub.ok('voice'); else hub.report('voice', 'warn', 'voice rejected at ' + pct + '%');
+      // Every verify refreshes the trusted session on both sides: the answer's
+      // trusted_session block is the server's own record (so the cache is right
+      // even if the read-back below cannot land), then /session/status confirms
+      // it. A rejection is a loss of trust, not a no-op.
+      if (trust) { trust.applyVerifyResult(d.trusted_session); renderTrust(await trust.refresh()); }
       refreshVoiceHealth();
     } catch (err) {
       if (isOffline) { setVoice('', 'Offline — voice check queued, will retry later.'); enqueueOffline({ fn: () => verifyVoiceCheck(false) }); }
-      else setVoice('bad', 'Voice check failed.');
+      else { setVoice('bad', 'Voice check failed: ' + (err.message || err)); hub.fail('voice', '/auth/verify: ' + (err.message || err)); }
     }
   }
   function setVoice(kind, text) { $('voiceStatus').className = 'voice-status' + (kind ? ' ' + kind : ''); $('voiceStatus').textContent = text; }
@@ -828,8 +1031,9 @@
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || 'enroll failed');
       setEnroll('link', 'Enrolled "' + name + '" (' + (d.sample_count || '?') + ' samples).');
+      hub.ok('voiceprint');
       refreshVoiceHealth();
-    } catch (err) { setEnroll('bad', 'Enroll failed: ' + (err.message || err)); }
+    } catch (err) { setEnroll('bad', 'Enroll failed: ' + (err.message || err)); hub.fail('voiceprint', '/voiceprints/enroll: ' + (err.message || err)); }
   });
   function setEnroll(kind, text) { $('enrollStatus').className = 'voice-status' + (kind ? ' ' + kind : ''); $('enrollStatus').textContent = text; }
 
@@ -843,8 +1047,9 @@
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || 'backfill failed');
       setBackfill('link', 'Backfill done: linked ' + (d.linked || 0) + ', skipped ' + (d.skipped || 0) + ', errors ' + (d.errors || 0) + '.');
+      hub.ok('voiceprint');
       refreshVoiceHealth();
-    } catch (err) { setBackfill('bad', 'Backfill failed: ' + (err.message || err)); }
+    } catch (err) { setBackfill('bad', 'Backfill failed: ' + (err.message || err)); hub.fail('voiceprint', 'backfill-global-speakers: ' + (err.message || err)); }
     finally { $('backfillBtn').disabled = false; }
   }
   function setBackfill(kind, text) { $('backfillStatus').className = 'voice-status' + (kind ? ' ' + kind : ''); $('backfillStatus').textContent = text; }
@@ -872,9 +1077,13 @@
 
   async function refreshVoiceHealth() {
     const box = $('voiceHealth'); if (!box) return;
+    // The trusted-session card leads the health panel: it is the answer to
+    // "is this browser trusted right now?", and it must not hide behind a
+    // voiceprint fetch that may be the thing that failed.
+    const trustHtml = trust ? trustCardHtml(trust.status()) : '';
     try {
       const [status, link] = await Promise.all([(await api('/voiceprints/status')).json(), (await api('/voiceprints/linkage')).json()]);
-      let html = '<div class="health-card"><div class="hc-title">Voiceprint Health</div>';
+      let html = trustHtml + '<div class="health-card"><div class="hc-title">Voiceprint Health</div>';
       const users = status.users || [];
       if (!users.length) html += '<div class="hc-row">No enrolled speakers yet.</div>';
       users.forEach(u => {
@@ -896,7 +1105,11 @@
       linked.forEach(s => { html += '<div class="link-item">' + escapeHtml(s.speaker_user_id || '?') + (s.is_owner ? ' (owner)' : '') + ' <span class="li-score">score ' + (s.score != null ? (s.score * 100).toFixed(0) + '%' : '?') + ' · ' + escapeHtml(s.method || '') + '</span></div>'; });
       html += '</div>';
       box.innerHTML = html;
-    } catch { box.innerHTML = '<div class="health-card"><div class="hc-row">Could not load voice health.</div></div>'; }
+      hub.ok('voice');
+    } catch (err) {
+      box.innerHTML = trustHtml + '<div class="health-card"><div class="hc-row">Could not load voice health: ' + escapeHtml(err.message || err) + '</div></div>';
+      hub.fail('voice health', '/voiceprints/status|linkage: ' + (err.message || err));
+    }
   }
 
   // ---------- capture ----------
@@ -963,8 +1176,11 @@
       if (!r.ok) throw new Error(d.detail || 'capture failed');
       $('capTranscript').value = d.transcript || '';
       showCapResult(d);
+      hub.ok('capture');
     };
     try {
+      capRecState.textContent = 'processing…';
+      hub.busy('capture', 'saving capture');
       await doPost();
     } catch (err) {
       if (isOffline) {
@@ -974,9 +1190,11 @@
         box.textContent = 'Offline — capture queued (' + clientCaptureId.slice(0, 8) + '), will sync when online.';
         capRecState.textContent = 'queued offline';
         $('capSaveBtn').disabled = true;
+        hub.report('capture', 'warn', 'queued offline (' + clientCaptureId.slice(0, 8) + ')');
       } else {
         capRecState.textContent = 'transcribe failed: ' + (err.message || err);
         $('capSaveBtn').disabled = false;
+        hub.fail('capture', '/capture: ' + (err.message || err));
       }
     }
   }
@@ -1030,14 +1248,362 @@
   const meetingFile = $('meetingFile');
   meetingFile.addEventListener('change', () => {
     const f = meetingFile.files && meetingFile.files[0];
-    $('processMeetingBtn').disabled = !f;
     $('meetingStatus').textContent = f ? 'Ready: ' + f.name : 'Upload an audio file to process.';
     $('meetingResults').style.display = 'none';
+    syncMeetingSubmitAffordance();
+    refreshQueueDepth();
   });
   $('processMeetingBtn').addEventListener('click', processMeeting);
+
+  // ---- bounded meeting queue (P1.2) ----
+  // /meeting/process admits at most max_concurrency + max_queue meetings and sheds
+  // the rest with 429 + Retry-After. Depth and limits come from /status, so the
+  // user can see saturation *before* uploading instead of only after a refusal.
+  function meetingQueueDepthText(snap) {
+    if (!snap || (snap.max_concurrency == null && snap.max_queue == null)) return '';
+    const running = Number(snap.in_flight || 0);
+    const queued = Number(snap.queued || 0);
+    const width = snap.max_concurrency == null ? '?' : snap.max_concurrency;
+    const depth = snap.max_queue == null ? '?' : snap.max_queue;
+    return running + '/' + width + ' running · ' + queued + '/' + depth + ' queued';
+  }
+  function renderMeetingQueue(snap, fromStatus) {
+    const box = $('meetingQueue'); if (!box) return;
+    const depth = meetingQueueDepthText(snap);
+    if (!depth) {
+      // A /status answer always carries meeting_queue, so nothing there means
+      // this server does not report depth. A 429 body may simply not carry it,
+      // and must not erase a depth line that is still true.
+      if (fromStatus) box.textContent = 'queue: not reported by this server';
+      syncMeetingSubmitAffordance();
+      return;
+    }
+    // A 429 body says so with `error`, a /status snapshot with saturated/accepting.
+    const full = snap.saturated === true || snap.accepting === false || snap.error === 'meeting_queue_full';
+    const used = Number(snap.in_flight || 0) + Number(snap.queued || 0);
+    const capacity = snap.capacity == null ? Number(snap.max_concurrency || 0) + Number(snap.max_queue || 0) : Number(snap.capacity);
+    box.textContent = 'queue: ' + used + '/' + capacity + ' in use · ' + depth
+      + (full ? ' — full, new uploads are refused; retry in ' + (snap.retry_after_seconds == null ? '?' : snap.retry_after_seconds) + 's' : ' — accepting');
+    box.style.color = full ? 'var(--amber)' : '';
+    box.setAttribute('data-queue-saturated', full ? 'true' : 'false');
+    // The configured limits, machine-readable, so the same numbers the line shows
+    // can be asserted and read by the submit affordance below.
+    box.setAttribute('data-queue-limits', (snap.max_concurrency == null ? '?' : snap.max_concurrency) + '+' + (snap.max_queue == null ? '?' : snap.max_queue));
+    state.meetingQueueSaturated = full;
+    // Kept for the submit affordance's tooltip: depth + limits in one place, so
+    // the pre-submit signal cannot disagree with the line above it.
+    state.meetingQueueSnapshot = {
+      in_flight: Number(snap.in_flight || 0),
+      queued: Number(snap.queued || 0),
+      max_concurrency: snap.max_concurrency == null ? null : Number(snap.max_concurrency),
+      max_queue: snap.max_queue == null ? null : Number(snap.max_queue),
+      retry_after_seconds: snap.retry_after_seconds == null ? null : Number(snap.retry_after_seconds),
+    };
+    syncMeetingSubmitAffordance();
+  }
+  // The queue line rides the ONE /status answer the model pill already reads, so
+  // depth costs no extra request and no second poll. Re-read it only when the
+  // depth could have just changed (panel opened, file picked, slot freed, 429).
+  function refreshQueueDepth() { return hub.refreshNow('model').catch(() => {}); }
+// Saturation is visible *before* submitting, not only after a refusal: the queue
+// line states the depth and the limits, and this stamps the same state onto the
+// submit control so the user sees it at the point of the click.
+// Deliberately not a disable: the depth is a snapshot from the shared /status read
+// (a poll plus a re-read whenever it could have changed), so the server stays the
+// authority — a slot may well be free by the time the button is pressed, and a
+// stale "full" must not lock the user out of an upload the server would accept.
+// The server's 429 remains the real verdict, and the queue line keeps updating.
+function syncMeetingSubmitAffordance() {
+    const btn = $('processMeetingBtn'); if (!btn) return;
+    const hasFile = !!(meetingFile.files && meetingFile.files[0]);
+    btn.disabled = state.meetingSubmitting || !hasFile;
+    if (!state.meetingQueueSaturated) {
+      btn.title = '';
+      btn.removeAttribute('data-queue-saturated');
+      return;
+    }
+    const snap = state.meetingQueueSnapshot || {};
+    const retry = snap.retry_after_seconds == null ? 'a short while' : (snap.retry_after_seconds + 's');
+    btn.title = 'Meeting queue is full (' + (snap.in_flight || 0) + '/' + (snap.max_concurrency == null ? '?' : snap.max_concurrency)
+      + ' running, ' + (snap.queued || 0) + '/' + (snap.max_queue == null ? '?' : snap.max_queue)
+      + ' queued) — the server would refuse this upload for about ' + retry + '.';
+    btn.setAttribute('data-queue-saturated', 'true');
+  }
+
+  // 429 on /meeting/process is admission control, not a broken upload: nothing was
+  // staged and no task row exists. Same envelope as the rate limiter's 429, so one
+  // affordance covers both — an honest "server busy — retry in Ns".
+  function meetingBusySeconds(body, res) {
+    const header = res && res.headers && res.headers.get ? res.headers.get('Retry-After') : null;
+    const secs = parseInt((body && body.retry_after_seconds) || header || '0', 10);
+    return isFinite(secs) && secs > 0 ? secs : 0;
+  }
+  function meetingBusyNotice(body, res) {
+    const secs = meetingBusySeconds(body, res);
+    const why = (body && body.error === 'meeting_queue_full') ? 'the meeting worker queue is full' : 'the server is shedding load';
+    const depth = meetingQueueDepthText(body);
+    return 'server busy — retry in ' + (secs > 0 ? secs + 's' : 'a moment')
+      + ' (' + why + (depth ? ', ' + depth : '') + '). Nothing was uploaded — press Process Meeting again.';
+  }
+  // ---- meeting task recovery (reliability plan §2) ----
+  // Task state is durable server-side and the task id is stable, so remembering
+  // it lets a refreshed tab (or a tab that reconnects to a server that restarted)
+  // pick the same task back up instead of stranding it at "Processing…".
+  const MEETING_TASK_KEY = 'sophia_meeting_task_id';
+  const meetingTaskActive = (s) => s === 'queued' || s === 'processing';
+  function storedMeetingTask() { try { return localStorage.getItem(MEETING_TASK_KEY) || ''; } catch (e) { return ''; } }
+  function rememberMeetingTask(id) { try { localStorage.setItem(MEETING_TASK_KEY, id); } catch (e) {} }
+  function forgetMeetingTask() { try { localStorage.removeItem(MEETING_TASK_KEY); } catch (e) {} }
+  // Streams one meeting task over the per-task websocket; falls back to 1.5s
+  // polling of /meeting/status/{task_id} if the socket can't be established.
+  function watchMeetingTask(taskId) {
+    return new Promise((resolve, reject) => {
+      let settled = false, ws = null, pollTimer = null;
+      const live = [];
+      const finish = (rec) => {
+        if (settled) return; settled = true;
+        if (pollTimer) clearTimeout(pollTimer);
+        if (ws) { try { ws.close(); } catch (e) {} }
+        if (rec && rec.status === 'completed' && rec.result) resolve(rec.result);
+        // Every other settled status (error, failed, interrupted) is terminal:
+        // report why it ended instead of polling a task that will never move.
+        // A cancelled task is terminal too, but it is not a failure — the flag
+        // travels with the error so the caller can say "cancelled", not "Error".
+        else if (rec && rec.status && !meetingTaskActive(rec.status)) {
+          const err = new Error(rec.error || ('Meeting ' + rec.status));
+          err.cancelled = rec.cancel_requested === true || rec.step === 'cancelled';
+          reject(err);
+        }
+        else reject(new Error('watch ended before the task finished'));
+      };
+      const startPolling = () => {
+        if (settled || pollTimer) return;
+        hub.report('meeting', 'warn', 'live stream unavailable; polling task status');
+        const tick = async () => {
+          if (settled) return;
+          try {
+            const t = await hub.fetchJSON('/meeting/status/' + taskId, { scope: 'meeting' });
+            if (!t || !t.status || !meetingTaskActive(t.status)) { finish(t || null); return; }
+            // The poll is the cancel's other settling path, so it keeps the same
+            // "a cancel is in flight" guard the websocket frames have.
+            if (t.cancel_requested && !state.meetingCancelling) {
+              state.meetingCancelling = true;
+              $('meetingStatus').textContent = 'Cancelling — stops at the next checkpoint.';
+            }
+            if (!state.meetingCancelling) {
+              $('meetingProgress').style.width = Math.max(5, t.progress_pct || 0) + '%';
+              $('meetingStatus').textContent = t.step || 'Processing…';
+            }
+          } catch (e) {
+            if (settled) return;
+            hub.report('meeting', 'error', '/meeting/status/' + taskId + ': ' + (e.message || e));
+            settled = true; reject(e); return;
+          }
+          pollTimer = setTimeout(tick, 1500);
+        };
+        pollTimer = setTimeout(tick, 1500);
+      };
+      try { ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/meeting/ws/' + encodeURIComponent(taskId)); }
+      catch (e) { startPolling(); return; }
+      ws.onmessage = (evt) => {
+        let msg; try { msg = JSON.parse(evt.data); } catch (e) { return; }
+        const p = msg.payload || {};
+        if (msg.type === 'ping') return;
+        if (msg.type === 'meeting_segment') {
+          live.push(p);
+          $('meetingStatus').textContent = 'Transcribing segment ' + p.index + '/' + p.total + '…';
+          $('meetingResults').style.display = '';
+          $('meetingTranscript').innerHTML = live.map(s =>
+            '<div class="seg"><span class="spk">' + escapeHtml(s.speaker_label || ('Speaker ' + ((s.speaker || 0) + 1))) + '</span> ' +
+            escapeHtml(s.transcript || (s.status === 'skipped' ? '(too short)' : '(pending)')) + '</div>').join('');
+          return;
+        }
+        if (msg.type === 'meeting_speakers') { $('meetingStatus').textContent = (p.num_speakers || 0) + ' speaker(s) detected…'; return; }
+        if (msg.type !== 'meeting_progress') return;
+        // A cancel in flight is already visible on the button; the frame must not
+        // overwrite it with the step the task was on when the cancel was asked for.
+        if (!p.cancelled && !state.meetingCancelling) {
+          $('meetingProgress').style.width = Math.max(5, p.pct || 0) + '%';
+          $('meetingStatus').textContent = (p.step === 'transcribing' && p.total)
+            ? 'Transcribing segment ' + p.segment + '/' + p.total + '…'
+            : (p.step || 'Processing…');
+        }
+        // `cancelled` is a third terminal step (the task did not fail; the user
+        // stopped it) and closes the stream exactly like `done`/`error` do.
+        if (p.step === 'done' || p.step === 'error' || p.cancelled || (p.status && !meetingTaskActive(p.status))) {
+          hub.fetchJSON('/meeting/status/' + taskId, { scope: 'meeting' }).then(finish).catch(() => startPolling());
+        }
+      };
+      ws.onerror = () => { if (!settled) { hub.note('warn', 'meeting', 'websocket error; falling back to status polling'); startPolling(); } };
+      ws.onclose = () => { if (!settled) { hub.note('warn', 'meeting', 'websocket closed before the task finished; falling back to status polling'); startPolling(); } };
+    });
+  }
+  function showMeetingOutcome(data) {
+    state.lastMeetingResult = data;
+    $('meetingProgress').style.width = '100%';
+    $('meetingStatus').textContent = 'Done. ' + (data.segments || []).length + ' segments, ' + (data.num_speakers || 0) + ' speaker(s).';
+    renderMeeting(data);
+    $('meetingResults').style.display = '';
+    $('dispatchMeetingBtn').disabled = !data.transcript;
+    hub.ok('meeting');
+  }
+  function showMeetingFailure(msg) {
+    forgetMeetingTask();
+    $('meetingStatus').textContent = 'Error: ' + msg;
+    $('meetingProgress').style.width = '0%';
+    hub.fail('meeting', msg);
+  }
+  // A cancel is not a failure: the meeting stopped because the user asked it to,
+  // and saying "Error:" would blame the server for a deliberate act. The task is
+  // forgotten either way — it will never progress again.
+  function showMeetingCancelled(msg) {
+    forgetMeetingTask();
+    $('meetingStatus').textContent = 'Cancelled. ' + (msg || 'The meeting stopped and its staged upload was discarded.');
+    $('meetingProgress').style.width = '0%';
+    state.meetingCancelling = false;
+    renderMeetingCancel(null);
+    hub.report('meeting', 'warn', 'meeting cancelled');
+  }
+  // Cancel is offered only while a task this page is watching is still live.
+  // `cancelling` disables the button so a double click cannot fire two requests
+  // (the route is idempotent, but the user should see one answer, not two).
+  function renderMeetingCancel(record) {
+    const btn = $('cancelMeetingBtn');
+    if (!btn) return;
+    const taskId = state.meetingTaskId;
+    const live = !!taskId && !!record
+      && record.task_id === taskId
+      && meetingTaskActive(record.status)
+      && record.cancel_requested !== true;
+    // One concept, so the flag and the disabled state cannot disagree: the control
+    // is an active offer only while the task is live *and* no cancel is in flight.
+    const offerable = live && !state.meetingCancelling;
+    btn.hidden = !taskId;
+    btn.disabled = !offerable;
+    btn.textContent = state.meetingCancelling ? 'Cancelling…' : 'Cancel Meeting';
+    btn.setAttribute('data-cancellable', offerable ? 'true' : 'false');
+  }
+  async function cancelMeetingTask() {
+    const taskId = state.meetingTaskId;
+    if (!taskId || state.meetingCancelling) return;
+    state.meetingCancelling = true;
+    renderMeetingCancel({ task_id: taskId, status: 'processing' });
+    $('meetingStatus').textContent = 'Cancelling…';
+    let res, body = {};
+    try {
+      res = await api('/meeting/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_id: taskId }),
+      });
+      body = await res.json().catch(() => ({}));
+    } catch (err) {
+      state.meetingCancelling = false;
+      $('meetingStatus').textContent = 'Could not reach the server to cancel: ' + (err.message || err);
+      hub.fail('meeting', '/meeting/cancel: ' + (err.message || err));
+      renderMeetingCancel({ task_id: taskId, status: 'processing' });
+      return;
+    }
+    if (res.status === 404) {
+      // Retention pruned it (or it never existed): nothing left to watch. The
+      // panel settles here rather than waiting for a terminal frame that will
+      // never come — the server deliberately holds the socket of an unknown id
+      // open, so the watch is abandoned and the next upload starts a new one.
+      forgetMeetingTask();
+      state.meetingCancelling = false;
+      $('meetingProgress').style.width = '0%';
+      $('meetingStatus').textContent = 'That meeting is no longer on the server — nothing to cancel.';
+      renderMeetingCancel(null);
+      hub.report('meeting', 'warn', 'cancel target already gone');
+      return;
+    }
+    if (res.status === 409) {
+      // Already terminal: settle from the record the answer carries, rather than
+      // waiting for a terminal frame that may already have been published.
+      state.meetingCancelling = false;
+      const rec = body.task;
+      if (rec && rec.status === 'completed' && rec.result) { showMeetingOutcome(rec.result); }
+      else showMeetingCancelled(rec ? (rec.error || ('Meeting already ' + rec.status)) : 'Meeting already finished');
+      renderMeetingCancel(null);
+      refreshQueueDepth();
+      return;
+    }
+    if (!res.ok) {
+      state.meetingCancelling = false;
+      $('meetingStatus').textContent = 'Cancel failed: ' + (body.detail || ('HTTP ' + res.status));
+      hub.fail('meeting', '/meeting/cancel: HTTP ' + res.status);
+      renderMeetingCancel({ task_id: taskId, status: 'processing' });
+      return;
+    }
+    // 200 (a queued meeting, already settled) or 202 (running, stops at its next
+    // checkpoint). Either way the watch is still the single owner of the outcome:
+    // the WS terminal frame — or the 1.5s status poll — settles the panel, which
+    // is also why the button stays disabled until then.
+    $('meetingStatus').textContent = body.settled
+      ? 'Cancelled. The queued meeting was dropped and its upload discarded.'
+      : 'Cancelling — the meeting stops at its next checkpoint (a stage already running finishes first).';
+    hub.report('meeting', 'busy', 'cancel requested');
+    refreshQueueDepth();
+  }
+  $('cancelMeetingBtn').addEventListener('click', cancelMeetingTask);
+  // Single owner of a running task: used by a fresh upload and by refresh recovery
+  // so a task is never watched twice.
+  async function followMeetingTask(taskId) {
+    if (state.meetingTaskId === taskId) return;
+    state.meetingTaskId = taskId;
+    renderMeetingCancel({ task_id: taskId, status: 'processing' });
+    hub.busy('meeting', 'meeting task running');
+    try { showMeetingOutcome(await watchMeetingTask(taskId)); }
+    catch (err) {
+      if (err && err.cancelled) showMeetingCancelled(err.message);
+      else showMeetingFailure(err.message);
+    }
+    finally {
+      state.meetingTaskId = null;
+      state.meetingCancelling = false;
+      renderMeetingCancel(null);
+      syncMeetingSubmitAffordance();
+      // The slot this meeting held is back: re-read the depth so the queue line
+      // stops claiming the server is full.
+      refreshQueueDepth();
+    }
+  }
+  // Re-attaches to the last remembered task. Runs when the Meetings tab opens, so
+  // it covers both a browser refresh and reconnecting to a restarted server.
+  async function resumeMeetingTask() {
+    const taskId = storedMeetingTask();
+    if (!taskId || state.meetingTaskId === taskId) return;
+    let t = null;
+    try {
+      // Shared exponential backoff: a transient blip must not strand the panel.
+      t = await hub.retry(
+        'meeting resume',
+        () => hub.fetchJSON('/meeting/status/' + encodeURIComponent(taskId), { scope: 'meeting' }),
+        { label: 're-attach meeting task ' + taskId.slice(0, 8), maxAttempts: 4 }
+      );
+    } catch (e) {
+      // 404/410: the task was pruned by retention — that is not a failure.
+      if (e && (e.status === 404 || e.status === 410)) { forgetMeetingTask(); return; }
+      $('meetingStatus').textContent = 'Could not re-attach to the previous meeting task: ' + (e.message || e);
+      return;
+    }
+    if (!t || !t.status) { forgetMeetingTask(); return; }
+    if (meetingTaskActive(t.status)) {
+      $('meetingProgress').style.width = Math.max(5, t.progress_pct || 0) + '%';
+      $('meetingStatus').textContent = 'Reconnected to in-progress meeting…';
+      await followMeetingTask(taskId);
+      return;
+    }
+    forgetMeetingTask();
+    if (t.status === 'completed' && t.result) { showMeetingOutcome(t.result); return; }
+    // A task cancelled before this tab reloaded is settled, not failed.
+    if (t.cancel_requested === true || t.step === 'cancelled') { showMeetingCancelled(t.error); return; }
+    showMeetingFailure(t.error || ('meeting ' + t.status));
+  }
   async function processMeeting() {
     const file = meetingFile.files && meetingFile.files[0]; if (!file) return;
-    $('processMeetingBtn').disabled = true; $('meetingProgress').style.width = '5%';
+    state.meetingSubmitting = true; syncMeetingSubmitAffordance();
+    $('meetingProgress').style.width = '5%';
     $('meetingStatus').textContent = 'Uploading…'; $('meetingResults').style.display = 'none';
     const form = new FormData();
     form.append('audio', file, file.name || 'meeting.webm'); form.append('summarize', 'true');
@@ -1045,25 +1611,30 @@
     try {
       const res = await api('/meeting/process', { method: 'POST', body: form });
       const init = await res.json();
-      if (!res.ok) throw new Error(init.detail || 'Upload failed');
-      const taskId = init.task_id; let done = false;
-      while (!done) {
-        await new Promise(r => setTimeout(r, 1500));
-        const t = await (await api('/meeting/status/' + taskId)).json();
-        if (!t || t.status === 'error') throw new Error((t && t.error) || 'Processing failed');
-        $('meetingProgress').style.width = Math.max(5, t.progress_pct || 0) + '%';
-        $('meetingStatus').textContent = t.step || 'Processing…';
-        if (t.status === 'completed' && t.result) {
-          done = true; state.lastMeetingResult = t.result;
-          $('meetingProgress').style.width = '100%';
-          $('meetingStatus').textContent = 'Done. ' + (t.result.segments || []).length + ' segments, ' + (t.result.num_speakers || 0) + ' speaker(s).';
-          renderMeeting(t.result);
-          $('meetingResults').style.display = '';
-          $('dispatchMeetingBtn').disabled = !t.result.transcript;
-        }
+      if (res.status === 429) {
+        // Admission control, not a broken upload (P1.2): the bounded queue shed
+        // the request, so nothing was staged and no task row exists. The
+        // remembered task is left alone — a meeting this page is already watching
+        // must not be forgotten because another upload was refused — and the
+        // depth in the 429 body paints the queue line immediately.
+        renderMeetingQueue(init);
+        $('meetingProgress').style.width = '0%';
+        $('meetingStatus').textContent = meetingBusyNotice(init, res);
+        const secs = meetingBusySeconds(init, res);
+        hub.report('meeting', 'busy', secs > 0 ? 'server busy; retry in ' + secs + 's' : 'server busy; retry shortly');
+        refreshQueueDepth();
+        return;
       }
-    } catch (err) { $('meetingStatus').textContent = 'Error: ' + err.message; $('meetingProgress').style.width = '0%'; }
-    finally { $('processMeetingBtn').disabled = false; }
+      if (!res.ok) throw new Error(init.detail || 'Upload failed');
+      forgetMeetingTask(); rememberMeetingTask(init.task_id);
+      $('meetingStatus').textContent = 'Processing…';
+      hub.busy('meeting', 'meeting uploaded; processing');
+      await followMeetingTask(init.task_id);
+    } catch (err) { showMeetingFailure(err.message); }
+    finally {
+      state.meetingSubmitting = false;
+      syncMeetingSubmitAffordance();
+    }
   }
   function renderMeeting(data) {
     const segs = data.segments || [];
@@ -1085,8 +1656,8 @@
   async function loadMeetingHistory() {
     const box = $('meetingHistory'); box.innerHTML = '<div class="hc-row">Loading…</div>';
     try {
-      const d = await (await api('/meeting/history?limit=20')).json();
-      if (d.error) { box.innerHTML = '<div class="hc-row">' + escapeHtml(d.error) + '</div>'; return; }
+      const d = await hub.fetchJSON('/meeting/history?limit=20', { scope: 'meeting' });
+      if (d.error) { box.innerHTML = '<div class="hc-row">' + escapeHtml(d.error) + '</div>'; hub.report('meeting', 'warn', '/meeting/history: ' + d.error); return; }
       const ms = d.meetings || [];
       if (!ms.length) { box.innerHTML = '<div class="hc-row">No meetings yet.</div>'; return; }
       box.innerHTML = ms.map(m => {
@@ -1102,12 +1673,15 @@
         if (!confirm('Delete this meeting from Neo4j?')) return;
         const r = await api('/meeting/history/' + encodeURIComponent(del.dataset.id), { method: 'DELETE' });
         if (r.ok) loadMeetingHistory();
+        else hub.fail('meeting', 'delete meeting failed with HTTP ' + r.status);
       }));
-    } catch { box.innerHTML = '<div class="hc-row">Could not load history.</div>'; }
+    } catch (e) {
+      box.innerHTML = '<div class="hc-row">Could not load history: ' + escapeHtml(e.message || e) + '</div>';
+    }
   }
   async function loadMeetingDetail(id) {
     try {
-      const d = await (await api('/meeting/history/' + encodeURIComponent(id))).json();
+      const d = await hub.fetchJSON('/meeting/history/' + encodeURIComponent(id), { scope: 'meeting' });
       if (d.error) { toast(d.error); return; }
       state.lastMeetingResult = d;
       renderMeeting(d);
@@ -1115,7 +1689,7 @@
       $('dispatchMeetingBtn').disabled = !d.transcript;
       $('meetingStatus').textContent = 'Loaded meeting from history.';
       goTab('meetings');
-    } catch (e) { toast('Load failed: ' + e.message); }
+    } catch (e) { toast('Load failed: ' + e.message); hub.fail('meeting', 'load meeting: ' + (e.message || e)); }
   }
 
   // ---------- dispatch ----------
@@ -1130,14 +1704,18 @@
     try { localStorage.setItem('sophia_dispatch_config', JSON.stringify(cfg)); } catch {}
     $('saveDispatchConfigBtn').textContent = 'Saved!'; setTimeout(() => $('saveDispatchConfigBtn').textContent = 'Save Config', 1500);
   });
+  // The assistx pill is also a registered refresher, so the shared hub loop owns
+  // it; this only adds the trace panel and never swallows errors.
   async function refreshDispatchStatus() {
     try {
-      const d = await (await api('/dispatch/status')).json();
+      const d = await hub.fetchJSON('/dispatch/status', { scope: 'assistx' });
       const p = $('assistxPill');
       if (d.assistx_reachable) { p.className = 'pill ok'; p.textContent = 'assistx: connected' + (d.assistx_webhook_status != null ? ' (' + d.assistx_webhook_status + ')' : ''); }
       else { p.className = 'pill bad'; p.textContent = 'assistx: unreachable'; }
       renderExecutionTrace(d.last_dispatch || null);
-    } catch { const p = $('assistxPill'); p.className = 'pill warn'; p.textContent = 'assistx: unknown'; }
+    } catch (e) {
+      const p = $('assistxPill'); p.className = 'pill warn'; p.textContent = 'assistx: unknown';
+    }
   }
   $('dispatchSendBtn').addEventListener('click', async () => {
     const cfg = dispatchCfg();
@@ -1154,6 +1732,7 @@
       refreshDispatchStatus(); renderExecutionTrace(d);
     } catch (err) {
       appendDispatchLog(payload.event_type, false, { error: err.message });
+      hub.fail('dispatch', '/dispatch/to-assistx: ' + (err.message || err));
     } finally { $('dispatchSendBtn').disabled = false; }
   });
   function appendDispatchLog(type, sent, d) {
@@ -1174,13 +1753,17 @@
     box.textContent = lines.join('\n');
     if (ack && ack.correlation_id && ack.sent) {
       try {
-        const t = await (await api('/dispatch/trace/' + ack.correlation_id)).json();
+        const t = await hub.fetchJSON('/dispatch/trace/' + ack.correlation_id, { scope: 'trace' });
         if (t.events && t.events.length) {
           lines.push('--- Trace (' + (t.current_state || 'unknown') + ') ---');
           t.events.forEach(e => lines.push('• ' + e.event_type));
           box.textContent = lines.join('\n');
         }
-      } catch {}
+      } catch (e) {
+        // Recorded by the hub; the trace panel keeps the local explanation.
+        lines.push('Trace unavailable: ' + (e.message || e));
+        box.textContent = lines.join('\n');
+      }
     }
   }
 
