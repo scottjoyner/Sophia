@@ -91,7 +91,7 @@ The deployment is not complete until all of these are true:
 4. Focused Python hardening tests pass.
 5. Playwright smoke test passes when browser dependencies are installed.
 6. Neo4j constraints install successfully in the target environment.
-7. `/diagnostics/offline` returns readiness, graph outbox, idempotency, and role data.
+7. `/status` reports readiness, graph write state, idempotency, and role data (there is **no** `/diagnostics/offline` route).
 8. UI Reliability Diagnostics panel renders and refreshes.
 9. Offline capture survives a page refresh while disconnected.
 10. Online retry uploads or reconciles without duplicate `SophiaCapture` nodes.
@@ -104,11 +104,13 @@ With the app running:
 ```bash
 curl http://127.0.0.1:8765/healthz
 curl http://127.0.0.1:8765/readyz
-curl http://127.0.0.1:8765/diagnostics/offline
-curl http://127.0.0.1:8765/graph/outbox/status
+curl http://127.0.0.1:8765/status
+curl http://127.0.0.1:8765/memory-graph/status
+curl http://127.0.0.1:8765/session/status?user_id=scott\&session_id=mobile
 ```
 
-Use `/capture/by-client-id/{client_capture_id}` to reconcile uncertain browser uploads.
+Idempotent-capture reconciliation is reported inside `/status`; there is no
+`/capture/by-client-id/{client_capture_id}` route in the current tree.
 
 ## Failure handling
 

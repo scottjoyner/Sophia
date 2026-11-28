@@ -16,12 +16,141 @@ voice-agent serve --host 0.0.0.0 --port 8765 --config configs/dev.yaml
 ```
 
 ## Container deployment
+`docker compose` will not start until the three mandatory secrets exist — see
+the bootstrap below.
 ```bash
 cd ~/git/Sophia/voice-agent
+cp .env.example .env
+# fill the "REQUIRED SECRETS" section: one `openssl rand -hex 32` per value
+docker compose config          # fail-fast check; errors name any missing secret
 docker compose up --build
 curl http://127.0.0.1:8765/healthz
+curl -i http://127.0.0.1:8765/readyz
 curl http://127.0.0.1:8765/status
 ```
+
+### Mandatory secrets
+
+Compose refuses to render (`${VAR:?...}` fails on unset *and* empty) unless all three
+are set, because each one has an insecure fallback in the code:
+
+| Variable | Why it is mandatory |
+|----------|---------------------|
+| `SOPHIA_ENROLLMENT_TOKEN` | Gates `POST /voiceprints/enroll`. Without it that endpoint accepts anonymous requests from anything reaching port 8765, so a stranger can append clips to a voiceprint. |
+| `SOPHIA_SESSION_SECRET` | HMAC key for the `sophia_session` cookie. Unset falls back to `insecure-dev-secret-change-me`, which is in git history, so those cookies are forgeable. |
+| `SOPHIA_APP_PASSWORD` | `POST /auth/login` passphrase. Unset falls back to `sophia`. |
+
+```bash
+cp .env.example .env
+printf 'SOPHIA_ENROLLMENT_TOKEN=%s\nSOPHIA_SESSION_SECRET=%s\nSOPHIA_APP_PASSWORD=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
+```
+
+Nothing else in the compose environment needs a secret — the webhook HMAC secrets,
+`NEO4J_PASSWORD`, and the auto-router key keep their defaults, and `*_FILE`
+variables remain available for deployments that mount secrets from files instead
+of `.env`. Running the server directly (`voice-agent serve`, no compose) is
+unaffected: it still uses the code's fallbacks, so do that only on a loopback
+dev box.
+
+Owner override is optional and fail-closed: `SOPHIA_OWNER_OVERRIDE_ENABLED`
+defaults to `false`, and enabling it without a token yields `503` on
+`/voiceprints/owner-override-enroll`, a hard error from the CLI, and a
+non-blocking `degraded` entry in `/readyz`. Details in
+[`docs/SECRETS.md`](docs/SECRETS.md).
+
+The container healthcheck probes `/readyz` (not `/healthz`) with a `--start-period`, so the
+container is only reported healthy once artifacts, the registry DB, and the capture directory are
+actually usable. A Neo4j outage keeps `/readyz` at `200` with `status: "degraded"`, because graph
+writes are queued for replay instead of blocking capture/verify.
+
+## Trusted voice sessions
+
+The **server** owns voice trust; the browser only mirrors it.
+
+- An accepted `POST /auth/verify` writes a row to `<artifacts_dir>/trusted_sessions.sqlite` and
+  returns a `trusted_session` block (`trusted`, `action`, `expires_at_ms`, `expires_in_ms`, `ttl_ms`).
+- `GET /session/status?user_id=&session_id=&device_id=&device_fingerprint=` is the authority. It always
+  answers `200` — an untrusted device is a normal answer, not an error — with `trusted` plus a `reason`
+  of `active` / `not_found` / `expired` / `rejected`, and `Cache-Control: no-store`.
+- `POST /session/clear` forgets one: a device identity clears exactly that session, no identity clears
+  every device of the `(user, session)` pair, `all=true` clears the user. Idempotent.
+- Both UIs read the server first and fall back to the `localStorage` mirror only when the server cannot
+  answer, and only as far as the mirror's own expiry — so a stale local entry can never *add* trust.
+  `Forget trusted session` in the UI clears the mirror **and** the server, and replays the server clear
+  when the device is offline.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `SOPHIA_TRUSTED_SESSION_ENABLED` | `true` | Turn the server-side store off entirely (`/session/status` then answers `disabled`) |
+| `SOPHIA_TRUSTED_SESSION_TTL_MINUTES` | `10` | How long an accepted verify keeps the device trusted. Each manual Verify pushes the expiry out again; a read-only `/session/status` lookup deliberately does **not** extend it |
+
+## Meeting admission control
+
+`POST /meeting/process` is bounded, so a burst of uploads cannot exhaust CPU/RAM:
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `SOPHIA_MEETING_MAX_CONCURRENCY` | `1` | Meetings processed at once. Serial by default: a meeting holds its decoded clip as float32 PCM (~0.9 GB at the 4 h ceiling) and diarization + whisper is CPU work on a 2-thread box |
+| `SOPHIA_MEETING_MAX_QUEUE` | `2` | Meetings allowed to *wait*, FIFO. A queued job holds only its staged upload on disk, never decoded audio |
+| `SOPHIA_MEETING_QUEUE_RETRY_AFTER_SECONDS` | `30` | Floor for the `Retry-After` hint, since the server cannot honestly predict when a slot frees |
+
+Past that, `/meeting/process` answers **429** rather than queueing silently:
+
+```json
+{
+  "ok": false,
+  "error": "meeting_queue_full",
+  "detail": "...",
+  "retry_after_seconds": 30,
+  "in_flight": 1,
+  "max_concurrency": 1,
+  "queued": 2,
+  "max_queue": 2
+}
+```
+
+with `Retry-After` and `X-Meeting-Queue-In-Flight` / `X-Meeting-Queue-Queued` headers. The queue is
+checked twice — before the body is staged and again after the upload finishes — and either rejection
+deletes the staged file and creates no task row, so a refused request leaks neither disk nor an "eternal
+processing" record. An admitted job answers `"state": "running"` or `"state": "queued"`.
+
+Depth is visible at `GET /status` → `meeting_queue`, `GET /meeting/tasks` → `queue`, and
+`GET /readyz` → `checks.meeting_queue` (informational — a process correctly shedding meetings is healthy).
+
+Limits worth knowing: the bound is **exact per process**, while the cross-process check reads the shared
+task table and can race by up to one admission per process, so a multi-worker deployment should *divide*
+the budget (2 workers ⇒ `SOPHIA_MEETING_MAX_CONCURRENCY=1` each, not `2` each). There is no user-facing
+cancel endpoint for a running meeting: shutdown cancels jobs and a slot is always freed, but a
+cancellation cannot interrupt a worker thread already inside `asyncio.to_thread` (it settles at the next
+await).
+
+## Upload limits
+
+Every file-accepting route shares one policy module (`server/upload_limits.py`): a per-route byte cap, an
+allowed-suffix and content-type set, and minimum/maximum duration checked after decode. Errors are
+`413` too large, `415` unsupported extension/content type, `400` empty upload, `422` outside the duration
+bounds. `/auth/verify` and `/auth/voice-login` cap at 15 MB (0.25–60 s), `/capture` and the two
+enrollment routes at 50 MB (enrollment 2–30 s), `/meeting/process` at 500 MB (1 s–4 h), and both
+websocket audio ingest paths at 50 MB per connection.
+
+Set `SOPHIA_AUDIO_CONVERSION_ENABLED=false` for a wav-only deployment: the readiness ffmpeg check
+becomes informational, non-wav uploads to the conversion routes answer `503` naming the variable, and
+the meeting worker decodes wav in process instead of shelling out.
+
+## UI status and diagnostics
+
+Both UIs — the console at `/` and the legacy page at `/legacy` — load the same status module
+(`/static/sophia-status.js`), so neither has its own idea of what "working" looks like. There is one
+visible state pill (`connected` / `degraded` / `offline` / `auth needed` / `processing` / `retrying`),
+one bounded log of refresh failures with retry backoff, and one refresh loop. When something looks
+stuck, the Diagnostics panel in the console (and the Debug Log on the legacy page) names the failing
+dependency instead of failing quietly; `/session/status` is deliberately never served from the service
+worker's cache, so a stale `trusted` verdict cannot outlive the session it describes.
+
+The browser specs that exercise this are `tests-ui/legacy-status.spec.ts`,
+`tests-ui/trusted-session.spec.ts`, and `tests-ui/legacy-trust-queue.spec.ts`
+(`npm install && npx playwright install chromium`, then `npm run test:ui`).
 
 The container config uses `hermes_overlay_v1`, writes artifacts under `/data`,
 and keeps the low-memory STT profile (`tiny`, `int8`, two CPU threads).
@@ -200,13 +329,29 @@ voice-agent mic --url ws://localhost:8765/ws --user scott --protocol hermes_over
 ```
 
 ## HTTP endpoints
-- `GET /healthz` - container liveness.
-- `GET /readyz` - artifact directory and protocol readiness.
-- `GET /status` - active sessions and runtime profile.
+- `GET /healthz` - container liveness (no filesystem, DB, or subprocess work).
+- `GET /readyz` - readiness. `200` with `ok: true` when core local work (upload → convert → persist →
+  transcribe) is possible; `503` with `blocking_failures` otherwise. Blocking checks: `artifacts_dir`,
+  `capture_dir`, `voiceprint_registry` (opens + `quick_check` + required tables), `ffmpeg` (while
+  `runtime.audio_conversion_enabled`), `protocol`, `model_config`. Graph/provider/STT-engine/relay/
+  owner-override issues are reported under `degraded` and never fail readiness — the container
+  healthcheck uses this endpoint.
+- `GET /status` - active sessions and runtime profile. Also reports `meeting_queue` and the
+  trusted-session store path with live/active counters.
+- `GET /session/status` - server-authoritative trusted voice session for this device. Always `200` with
+  `trusted` + `reason`, `Cache-Control: no-store`.
+- `POST /session/clear` - forget trusted voice sessions (this device, the whole `(user, session)` pair,
+  or `all=true` for the user). See [Trusted voice sessions](#trusted-voice-sessions).
 - `GET /events?after_id=0&session_id=...` - recent pipeline events.
 - `WS /events` - live event stream.
 - `POST /intent` - classify transcript and return the Hermes prompt.
 - `POST /voice-chat` - classify transcript and run the configured LLM path.
+- `POST /meeting/process` - diarize + transcribe + summarize a meeting. Bounded: `429`
+  `meeting_queue_full` when saturated. See [Meeting admission control](#meeting-admission-control).
+- `GET /meeting/status/{task_id}` - durable state for one meeting job (survives a container restart).
+- `GET /meeting/tasks` - task retention view plus live meeting-queue depth.
+- `WS /meeting/ws/{task_id}` - `meeting_progress` / `meeting_speakers` / `meeting_segment` for one task.
+- `WS /meeting/live-diarize` - streaming PCM16 diarization, per-segment speaker labels.
 - `POST /voiceprints/train-neo4j` - train a voiceprint from audio paths in Neo4j.
 - `GET /memory-graph/status` - inspect the configured Neo4j memory graph target.
 
