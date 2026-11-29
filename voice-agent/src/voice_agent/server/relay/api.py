@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from ..events import EventBus, event_to_dict
 from .broker import RelayBroker, RelayError
+from .heartbeat_payload import HeartbeatPayloadError, validate_heartbeat_payload
 from .models import (
     AttachRequest,
     AudioChunkRequest,
@@ -407,7 +408,7 @@ refresh(); setInterval(refresh, 5000);
                 data = json.loads(await websocket.receive_text())
                 msg_type = data.get("type")
                 if msg_type == "authenticate":
-                    payload = DeviceHeartbeatRequest(**data)
+                    payload = validate_heartbeat_payload(data)
                     if not payload.lease_token:
                         raise RelayError("Relay websocket authentication requires an active lease token", 401)
                     result = broker.heartbeat(payload.device_id, payload.session_id or session_id, payload.lease_token, payload.seq, payload.ts_ms, device_token=payload.device_token)
@@ -459,7 +460,7 @@ refresh(); setInterval(refresh, 5000);
                     await websocket.send_text(json.dumps({"type": "resume", "payload": result}))
                 elif msg_type == "heartbeat":
                     ensure_authenticated()
-                    payload = DeviceHeartbeatRequest(**data)
+                    payload = validate_heartbeat_payload(data)
                     result = broker.heartbeat(payload.device_id, payload.session_id or session_id, payload.lease_token, payload.seq, payload.ts_ms, device_token=payload.device_token)
                     await websocket.send_text(json.dumps({"type": "heartbeat", "payload": result}))
                 elif msg_type == "events":
@@ -470,7 +471,7 @@ refresh(); setInterval(refresh, 5000);
                     await websocket.send_text(json.dumps({"type": "error", "error": f"unsupported relay frame: {msg_type}"}))
         except WebSocketDisconnect:
             return
-        except (RelayError, ValidationError) as exc:
+        except (RelayError, ValidationError, HeartbeatPayloadError) as exc:
             status_code = exc.status_code if isinstance(exc, RelayError) else 422
             await websocket.send_text(json.dumps({"type": "error", "error": str(exc), "status_code": status_code}))
         finally:
