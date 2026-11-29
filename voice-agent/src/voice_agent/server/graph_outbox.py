@@ -217,6 +217,62 @@ class GraphOutbox:
 
 SUPPORTED_OUTBOX_KINDS = {"capture", "meeting"}
 
+_REQUIRED_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "capture": ("user_id", "capture_id"),
+    "meeting": ("meeting_id",),
+}
+_OPTIONAL_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "capture": ("transcript", "audio_path", "content_type"),
+    "meeting": ("transcript", "summary"),
+}
+_OPTIONAL_MAPPING_FIELDS: dict[str, tuple[str, ...]] = {"capture": ("metadata", "context")}
+_OPTIONAL_LIST_FIELDS: dict[str, tuple[str, ...]] = {"meeting": ("segments",)}
+_OPTIONAL_NUMBER_FIELDS: dict[str, tuple[str, ...]] = {
+    "capture": ("duration_ms",),
+    "meeting": ("duration_s",),
+}
+_OPTIONAL_INT_FIELDS: dict[str, tuple[str, ...]] = {"meeting": ("num_speakers",)}
+
+
+def validate_outbox_payload(kind: str, payload: Any) -> list[str]:
+    """Return replay-blocking errors for a queued graph write.
+
+    Pure: no database, clock, or network access, and ``payload`` is never
+    mutated. An empty result means the payload is safe to hand to the Neo4j
+    writers used by :func:`replay_graph_outbox_items`.
+    """
+    if kind not in SUPPORTED_OUTBOX_KINDS:
+        return [f"Unsupported graph outbox kind: {kind}"]
+    if not isinstance(payload, dict):
+        return ["Outbox payload must be a mapping"]
+
+    errors: list[str] = []
+    for field in _REQUIRED_TEXT_FIELDS[kind]:
+        value = payload.get(field)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"Missing or invalid required field '{field}'")
+    for field in _OPTIONAL_TEXT_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"Optional field '{field}' must be a string or None")
+    for field in _OPTIONAL_MAPPING_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, dict):
+            errors.append(f"Optional field '{field}' must be a mapping or None")
+    for field in _OPTIONAL_LIST_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, list):
+            errors.append(f"Optional field '{field}' must be a list or None")
+    for field in _OPTIONAL_NUMBER_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            errors.append(f"Optional field '{field}' must be a number or None")
+    for field in _OPTIONAL_INT_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            errors.append(f"Optional field '{field}' must be an integer or None")
+    return errors
+
 
 def replay_graph_outbox_items(
     outbox: GraphOutbox,
@@ -245,8 +301,9 @@ def replay_graph_outbox_items(
     for item in due_items:
         processed += 1
         try:
-            if item.kind not in SUPPORTED_OUTBOX_KINDS:
-                raise RuntimeError(f"Unsupported graph outbox kind: {item.kind}")
+            payload_errors = validate_outbox_payload(item.kind, item.payload)
+            if payload_errors:
+                raise ValueError("; ".join(payload_errors))
             if item.kind == "capture":
                 p = item.payload
                 save_capture_to_neo4j(
