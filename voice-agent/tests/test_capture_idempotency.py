@@ -66,3 +66,31 @@ def test_capture_idempotency_long_key_is_truncated_consistently(tmp_path):
 
     assert replay is not None
     assert replay["client_capture_id"] == "k" * 128
+
+
+def test_normalize_key_unicode_whitespace_collision_is_fail_closed(tmp_path):
+    # Injected Unicode whitespace around the same logical id must normalize to
+    # one canonical key, so distinct raw inputs deliberately collide on replay.
+    base = "client-9"
+    variants = (
+        "\u00a0" + base + "\u00a0",  # no-break space
+        "\u2003" + base + "\u2003",  # em space
+        "\u3000" + base + "\u3000",  # ideographic space
+    )
+    assert {CaptureIdempotencyStore.normalize_key(v) for v in variants} == {base}
+
+    store = CaptureIdempotencyStore(tmp_path / "idempotency.sqlite")
+    store.put(variants[0], "server-9", {"ok": True, "capture_id": "server-9"})
+    replay = store.get(variants[2])
+    assert replay is not None
+    assert replay["client_capture_id"] == base
+    assert replay["capture_id"] == "server-9"
+    assert replay["idempotent_replay"] is True
+
+    # Fail-closed: a key made only of Unicode whitespace normalizes to empty
+    # and is never stored or replayed.
+    whitespace_only = "\u00a0\u2003\u3000"
+    assert CaptureIdempotencyStore.normalize_key(whitespace_only) == ""
+    store.put(whitespace_only, "server-x", {"ok": True})
+    assert store.get(whitespace_only) is None
+    assert store.counts()["total"] == 1
