@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...util.time import now_ms as current_time_ms
+from .session_status import map_session_status
 from .store import RelayStore
 
 
@@ -266,20 +267,18 @@ class RelayBroker:
         if not session:
             raise RelayError(f"Unknown session: {session_id}", 404)
         lease = self.store.get_lease(session_id)
-        if lease and lease.get("revoked_at_ms") is None and lease["lease_expires_at_ms"] <= now:
+        lease_status = map_session_status(lease, now)
+        if lease_status["expired"]:
             promoted = self.expire_session(session_id, now_ms=now)
             promoted["lease"] = {**(self._public_lease(lease) or {}), "expired": True}
             return promoted
         active_device = self.store.get_device(session.get("active_device_id")) if session.get("active_device_id") else None
         lease_public = self._public_lease(lease) if lease else None
-        ttl_remaining = None
-        if lease and lease.get("revoked_at_ms") is None:
-            ttl_remaining = max(0, int(lease["lease_expires_at_ms"]) - now)
         return {
             "ok": True,
             **self._public_session(session),
             "lease": lease_public,
-            "lease_ttl_ms_remaining": ttl_remaining,
+            "lease_ttl_ms_remaining": lease_status["ttl_ms_remaining"],
             "active_device": self._public_device(active_device) if active_device else None,
             "fallback_candidates": [self._public_device(device) for device in self.store.candidate_fallback_devices(owner_id=session.get("owner_id", "scott"), exclude_device_id=session.get("active_device_id"), now_ms=now)],
         }
