@@ -44,3 +44,25 @@ def test_capture_idempotency_expired_entry_is_removed(tmp_path):
 
     assert store.get("client-1") is None
     assert store.prune_expired() >= 0
+
+
+def test_normalize_key_strips_and_truncates() -> None:
+    assert CaptureIdempotencyStore.normalize_key("  client-1  ") == "client-1"
+    assert CaptureIdempotencyStore.normalize_key("x" * 200) == "x" * 128
+    assert len(CaptureIdempotencyStore.normalize_key("y" * 500)) == 128
+
+
+def test_normalize_key_whitespace_only_is_empty() -> None:
+    assert CaptureIdempotencyStore.normalize_key(None) == ""
+    assert CaptureIdempotencyStore.normalize_key("   ") == ""
+
+
+def test_capture_idempotency_long_key_is_truncated_consistently(tmp_path):
+    store = CaptureIdempotencyStore(tmp_path / "idempotency.sqlite")
+    long_key = "k" * 200
+    store.put(long_key, "server-1", {"ok": True})
+
+    replay = store.get(long_key)
+
+    assert replay is not None
+    assert replay["client_capture_id"] == "k" * 128
